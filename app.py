@@ -13289,18 +13289,7 @@ def safe_extend_row_indices(
     if (not insurance_carrier_col or insurance_carrier_col not in processed_df.columns) and not agent.get(
         "is_senior", False
     ):
-        insurance_fallback_candidates = [
-            "Insurance Carrier",
-            "Insurance Carrier Name",
-            "Carrier Name",
-            "Insurance",
-            "Primary Insurance",
-            "Ins Carrier",
-        ]
-        for col_name in insurance_fallback_candidates:
-            if col_name in processed_df.columns:
-                insurance_carrier_col = col_name
-                break
+        insurance_carrier_col = _detect_insurance_carrier_column(processed_df)
 
     # First filter: Remove secondary insurance rows for "Single" preference agents
     # Also check assigned insurance company for "Single" preference agents
@@ -13758,31 +13747,167 @@ def can_agent_work_with_insurance(agent, row_insurance):
     return False
 
 
+def _is_pms_payer_column(col):
+    return str(col).strip().lower() == "(pms) payer"
+
+
+def _detect_pms_patient_id_column(df):
+    if df is None or not hasattr(df, "columns"):
+        return None
+    for col in df.columns:
+        if str(col).strip().lower() == "(pms) patient id":
+            return col
+    return None
+
+
+def _detect_insurance_type_column(df):
+    if df is None or not hasattr(df, "columns"):
+        return None
+    for col in df.columns:
+        if str(col).strip().lower() == "insurance type":
+            return col
+    return None
+
+
+def _normalize_patient_id_value(value):
+    if pd.isna(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return ""
+    try:
+        if text.endswith(".0") and text.replace(".", "", 1).replace("-", "", 1).isdigit():
+            return str(int(float(text)))
+    except (TypeError, ValueError):
+        pass
+    return text
+
+
+def _normalize_insurance_type_value(value):
+    if pd.isna(value):
+        return ""
+    text = str(value).strip().upper()
+    if text in {"PRIMARY", "SECONDARY"}:
+        return text
+    return ""
+
+
+def _keep_primary_secondary_patient_pairs_together(
+    processed_df, agent_allocations=None
+):
+    """
+    If the same (PMS) Patient ID has both PRIMARY and SECONDARY Insurance Type
+    rows, assign all of those rows to one agent.
+
+    PRIMARY's assigned agent is the anchor. If PRIMARY is blank, SECONDARY's
+    assigned agent is used. Unassigned pairs are left alone.
+    """
+    if processed_df is None or "Agent Name" not in getattr(processed_df, "columns", []):
+        return 0
+    pid_col = _detect_pms_patient_id_column(processed_df)
+    type_col = _detect_insurance_type_column(processed_df)
+    if not pid_col or not type_col:
+        return 0
+
+    groups = {}
+    for idx in processed_df.index:
+        ins_type = _normalize_insurance_type_value(processed_df.at[idx, type_col])
+        if ins_type not in {"PRIMARY", "SECONDARY"}:
+            continue
+        pid = _normalize_patient_id_value(processed_df.at[idx, pid_col])
+        if not pid:
+            continue
+        groups.setdefault(pid, {"PRIMARY": [], "SECONDARY": []})[ins_type].append(idx)
+
+    agents_by_name = {}
+    for ag in agent_allocations or []:
+        key = str(ag.get("name") or "").strip().lower()
+        if key:
+            agents_by_name[key] = ag
+
+    moved = 0
+    for parts in groups.values():
+        if not parts["PRIMARY"] or not parts["SECONDARY"]:
+            continue
+        target_name = ""
+        for idx in parts["PRIMARY"]:
+            name = _get_agent_name_at(processed_df, idx)
+            if name:
+                target_name = name
+                break
+        if not target_name:
+            for idx in parts["SECONDARY"]:
+                name = _get_agent_name_at(processed_df, idx)
+                if name:
+                    target_name = name
+                    break
+        if not target_name:
+            continue
+
+        supervisor = ""
+        ag = agents_by_name.get(target_name.strip().lower())
+        if ag:
+            supervisor = ag.get("supervisor", "")
+
+        for idx in parts["PRIMARY"] + parts["SECONDARY"]:
+            if _get_agent_name_at(processed_df, idx) == target_name:
+                continue
+            _set_agent_name_at(processed_df, idx, target_name)
+            if "Supervisor" in processed_df.columns:
+                processed_df.at[idx, "Supervisor"] = supervisor
+            moved += 1
+
+    if moved and agent_allocations:
+        _sync_agent_allocated_counts_from_df(processed_df, agent_allocations)
+    return moved
+
+
+
+
+
+def _is_dental_primary_ins_carr_column(col):
+    cl = str(col).strip().lower()
+    return (
+        "dental" in cl
+        and "primary" in cl
+        and "ins" in cl
+        and "carr" in cl
+    )
+
+
 def _detect_insurance_carrier_column(df):
     """Find the primary insurance column used for allocation matching."""
     if df is None or not hasattr(df, "columns"):
         return None
-    preferred = [
-        "Dental Primary Ins Carr",
-        "Insurance Carrier",
-        "Insurance Carrier Name",
-        "Carrier Name",
-        "Primary Insurance",
-        "Ins Carrier",
-        "Insurance",
-    ]
-    for name in preferred:
-        if name in df.columns:
-            return name
+    dental_primary = None
+    fallback = None
+    preferred_fallbacks = {
+        "insurance carrier",
+        "insurance carrier name",
+        "carrier name",
+        "primary insurance",
+        "ins carrier",
+        "insurance",
+        "carrier",
+        "dental primary ins carr",
+    }
     for col in df.columns:
-        cl = str(col).strip().lower()
-        if "insurance" in cl and any(
-            token in cl for token in ("carrier", "primary", "ins")
+        if _is_pms_payer_column(col):
+            return col
+        if dental_primary is None and _is_dental_primary_ins_carr_column(col):
+            dental_primary = col
+            continue
+        key = str(col).strip().lower()
+        if fallback is None and key in preferred_fallbacks:
+            fallback = col
+            continue
+        if fallback is None and "insurance" in key and any(
+            token in key for token in ("carrier", "primary", "ins")
         ):
-            return col
-        if cl in ("carrier name", "carrier"):
-            return col
-    return None
+            fallback = col
+    return dental_primary or fallback
 
 
 def _select_insurance_capable_agent(agents, processed_df, row_idx, insurance_col=None):
@@ -14229,10 +14354,13 @@ def format_insurance_column_in_dataframe(df, column_name):
 
 
 def drop_auditors_column_from_export_df(df):
-    """Remove Auditors from exported allocation workbooks (not written from staff data)."""
-    if df is None or "Auditors" not in df.columns:
+    """Remove columns that should not appear in exported allocation workbooks."""
+    if df is None:
         return df
-    return df.drop(columns=["Auditors"])
+    drop_cols = [col for col in ("Auditors", "Team Leader") if col in df.columns]
+    if not drop_cols:
+        return df
+    return df.drop(columns=drop_cols)
 
 
 def detect_and_assign_new_insurance_companies(
@@ -14665,13 +14793,6 @@ def process_allocation_files_with_dates(
                 appointment_date_col = col
             elif "receive" in col.lower() and "date" in col.lower():
                 receive_date_col = col
-            elif (
-                "dental" in col.lower()
-                and "primary" in col.lower()
-                and "ins" in col.lower()
-                and "carr" in col.lower()
-            ):
-                insurance_carrier_col = col
             elif col.lower() in ["remark", "remarks"]:
                 remark_col = col
             elif (
@@ -14683,6 +14804,8 @@ def process_allocation_files_with_dates(
                 secondary_insurance_col = col
             elif normalized_col == "oon20":
                 oon20_location_col = col
+
+        insurance_carrier_col = _detect_insurance_carrier_column(processed_df)
 
         # Cache OON 20% data column for downstream allocation helpers
         processed_df.attrs["oon20_location_col"] = oon20_location_col
@@ -22383,15 +22506,10 @@ def process_allocation_files_with_dates(
                     if "Supervisor" not in processed_df.columns:
                         processed_df["Supervisor"] = ""
 
-                    # Initialize Team Leader column if it doesn't exist
-                    if "Team Leader" not in processed_df.columns:
-                        processed_df["Team Leader"] = ""
-
-                    # Set agent name, supervisor, and team leader for each allocated row
+                    # Set agent name and supervisor for each allocated row
                     for agent in agent_allocations:
                         agent_name = agent["name"]
                         agent_supervisor = agent.get("supervisor", "")
-                        agent_team_leader = agent.get("team_leader", "")
                         row_indices = agent.get("row_indices", [])
                         if row_indices:
                             # Filter to only valid row labels present in the dataframe
@@ -22406,10 +22524,6 @@ def process_allocation_files_with_dates(
                                 # Set supervisor for all rows allocated to this agent
                                 processed_df.loc[valid_indices, "Supervisor"] = (
                                     agent_supervisor
-                                )
-                                # Set team leader for all rows allocated to this agent
-                                processed_df.loc[valid_indices, "Team Leader"] = (
-                                    agent_team_leader
                                 )
 
                     # FINAL OON 20% ENFORCEMENT (hard restriction + reallocation attempt)
@@ -24122,6 +24236,9 @@ def process_allocation_files_with_dates(
                                 _ag.get("assigned_insurance") or ""
                             ).strip()
                             break
+                    _keep_primary_secondary_patient_pairs_together(
+                        processed_df, agent_allocations
+                    )
                     if reconciliation_rows:
                         allocated_by_name = {
                             str(a.get("name") or "").strip().lower(): int(
@@ -27096,19 +27213,9 @@ def upload_data_file():
         # Use parse_dates=False to prevent automatic date parsing that differs between Windows and Mac
         data_file_data = pd.read_excel(filename, sheet_name=None, parse_dates=False)
 
-        # Format insurance company names in "Dental Primary Ins Carr" column for better allocation
+        # Format insurance company names in "(PMS) Payer" for better allocation
         for sheet_name, df in data_file_data.items():
-            # Find the insurance carrier column (case-insensitive)
-            insurance_col = None
-            for col in df.columns:
-                if (
-                    "dental" in col.lower()
-                    and "primary" in col.lower()
-                    and "ins" in col.lower()
-                    and "carr" in col.lower()
-                ):
-                    insurance_col = col
-                    break
+            insurance_col = _detect_insurance_carrier_column(df)
 
             if insurance_col:
                 data_file_data[sheet_name] = format_insurance_column_in_dataframe(
@@ -34289,31 +34396,32 @@ def generate_all_trackers_from_dataframe(
 
 
 IMAGEN_SHIFT_REQUIRED_COLUMNS = [
-    "Location",
-    "Provider Name",
+    "Received Date",
     "Appointment Date",
-    "(PMS) Patient ID",
-    "Patient Name",
-    "(PMS) Payer",
+    "Carrier Phone",
+    "(PMS) Plan ID",
     "Insurance Type",
+    "Subscriber Name",
+    "Subscriber DOB",
+    "Patient Name",
+    "Patient DOB",
     "Status",
-    "AirPay Estimate",
+    "Provider Name",
+    "Location",
+    "(PMS) Subscriber ID",
+    "Priority Status",
     "OON 20%",
-    "Received date",
-    "Status Code",
-    "Comment",
-    "Plan Name",
-    "Plan Number",
-    "Group Number",
-    "Category",
-    "Relationship",
-    "Agent Name",
-    "Supervisor",
-    "Work Date",
+    "(PMS) Patient ID",
+    "(PMS) Payer",
+    "Airpay Estimate",
     "Remark",
+    "Status Code",
     "Missing Info AP",
     "PMS Update",
-    "Priority Status",
+    "Comment",
+    "Work Date",
+    "Agent Name",
+    "Supervisor",
     "Auditor",
     "QC Agent",
     "QC Status",
@@ -39204,15 +39312,7 @@ def get_allocation_summary(agent_name, agent_info):
                 summary["unknown_priority_count"] = len(allocated_df[unknown_mask])
 
             # Get unique insurance companies
-            insurance_col = None
-            for col in allocated_df.columns:
-                if (
-                    "dental" in col.lower()
-                    and "primary" in col.lower()
-                    and "ins" in col.lower()
-                ):
-                    insurance_col = col
-                    break
+            insurance_col = _detect_insurance_carrier_column(allocated_df)
 
             if insurance_col:
                 insurance_companies = allocated_df[insurance_col].dropna().unique()

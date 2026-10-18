@@ -1500,6 +1500,7 @@ def _build_and_save_imagen_xlsx(sheets, agent_allocs, dest_path):
                 cols.insert(insert_at, "Supervisor")
                 df_copy = df_copy[cols]
             df_copy = drop_auditors_column_from_export_df(df_copy)
+            df_copy = _ensure_allocation_date_first_column(df_copy)
             df_copy.to_excel(writer, sheet_name=str(sheet_name)[:31], index=False)
 
     output_buffer.seek(0)
@@ -14361,6 +14362,21 @@ def drop_auditors_column_from_export_df(df):
     if not drop_cols:
         return df
     return df.drop(columns=drop_cols)
+
+
+def _ensure_allocation_date_first_column(df, default_date=None):
+    """Put a blank Allocation Date column first in Imagen Allocation output."""
+    if df is None or not isinstance(df, pd.DataFrame):
+        return df
+
+    alloc_cols = [
+        col
+        for col in df.columns
+        if str(col).strip().lower() == "allocation date"
+    ]
+    out = df.drop(columns=alloc_cols) if alloc_cols else df.copy()
+    out.insert(0, "Allocation Date", "")
+    return out
 
 
 def detect_and_assign_new_insurance_companies(
@@ -27838,6 +27854,7 @@ def download_result():
                         df_copy = df_copy[cols]
 
                     df_copy = drop_auditors_column_from_export_df(df_copy)
+                    df_copy = _ensure_allocation_date_first_column(df_copy)
 
                     df_copy.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -34396,6 +34413,7 @@ def generate_all_trackers_from_dataframe(
 
 
 IMAGEN_SHIFT_REQUIRED_COLUMNS = [
+    "Allocation Date",
     "Received Date",
     "Appointment Date",
     "Carrier Phone",
@@ -34438,6 +34456,7 @@ def _normalize_imagen_shift_header(value):
 
 IMAGEN_SHIFT_DATE_COLUMNS = frozenset(
     {
+        "allocation date",
         "appointment date",
         "received date",
         "work date",
@@ -34454,7 +34473,7 @@ def _format_imagen_shift_date_value(value):
 
 def format_imagen_shift_dates(file_data):
     """
-    Coerce Appointment Date, Received date, and Work Date to MM/DD/YYYY.
+    Coerce Allocation Date, Appointment Date, Received date, and Work Date to MM/DD/YYYY.
     Unparseable values are left unchanged so the upload can still proceed.
     """
     if not file_data:
@@ -37791,6 +37810,7 @@ def download_agent_file():
                         ).dt.strftime("%m/%d/%Y")
 
                 agent_df_copy = drop_auditors_column_from_export_df(agent_df_copy)
+                agent_df_copy = _ensure_allocation_date_first_column(agent_df_copy)
 
                 agent_df_copy.to_excel(
                     writer, sheet_name=f"{agent_name}_Allocation", index=False
@@ -39383,6 +39403,7 @@ def create_agent_excel_file(agent_name, agent_info):
                 allocated_df = main_df.iloc[row_indices].copy()
 
         allocated_df = drop_auditors_column_from_export_df(allocated_df)
+        allocated_df = _ensure_allocation_date_first_column(allocated_df)
 
         # Create Excel buffer
         excel_buffer = io.BytesIO()

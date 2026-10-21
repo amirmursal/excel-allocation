@@ -5438,7 +5438,7 @@ HTML_TEMPLATE = """
                             </label>
                             <input type="text" id="general-allocation-subject" maxlength="200" placeholder="Type the email subject" style="width: min(640px, 100%); padding: 8px 12px; font-size: 14px; border-radius: 6px; border: 1px solid #ccc;">
                             <p style="margin: 8px 0 0 0; font-size: 12px; color: #666;">
-                                This subject is used for every General Allocation email you send.
+                                This subject is used for every General Allocation email you send. The email has no body text.
                             </p>
                         </div>
                         <p style="margin: 10px 0 0 0; font-size: 12px; color: #666;">
@@ -26518,9 +26518,10 @@ def build_email_agent_allocation_message(
         subject = str(custom_subject or "").strip()
         if not subject:
             raise ValueError("Email subject is required for General Allocation.")
+        html_content = "<html><body></body></html>"
     else:
         subject = f"Your Work Allocation - {agent_name} - {today_date}"
-    html_content = f"""
+        html_content = f"""
             <html>
             <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
                 <h2>Your Work Allocation - {safe_agent}</h2>

@@ -1614,6 +1614,18 @@ pending_verification_agents = None
 pending_verification_rows_by_agent = None
 pending_verification_sent = set()
 
+# Email Mismatch allocation data
+email_mismatch_staff_details = None
+email_mismatch_staff_filename = None
+email_mismatch_allocation_filename = None
+email_mismatch_missing_df = None
+email_mismatch_rows_by_agent = None
+email_mismatch_agents_list = None
+email_mismatch_pivot = None
+email_mismatch_pivot_total = 0
+email_mismatch_sent = set()
+email_mismatch_tracker_sent = False
+
 # Agent processing result
 agent_processing_result = None
 agent_allocations_data = None
@@ -2818,6 +2830,7 @@ OUTBOUND_ALLOCATION_PROCESS_LABEL = {
     "email_allocation": "Email allocation (legacy — main agent work file)",
     "main_approval": "Main allocation (approval email — main agent work file)",
     "auditor_email_allocation": "Imagen QC allocation — Auditor (QCP upload)",
+    "email_mismatch_allocation": "Email mismatch allocation data",
 }
 
 # Email Agents tab: which agent-menu upload must follow this send (slug -> ORM model, digest label)
@@ -5392,6 +5405,9 @@ HTML_TEMPLATE = """
                         <button type="button" id="email-tab-pending" onclick="switchEmailTab('pending')" style="padding: 12px 24px; font-size: 14px; font-weight: 600; border: none; border-bottom: 3px solid transparent; background: transparent; color: #999; cursor: pointer; transition: all 0.2s;">
                             <i class="fas fa-file-pdf"></i> Email Pending Verification
                         </button>
+                        <button type="button" id="email-tab-mismatch" onclick="switchEmailTab('mismatch')" style="padding: 12px 24px; font-size: 14px; font-weight: 600; border: none; border-bottom: 3px solid transparent; background: transparent; color: #999; cursor: pointer; transition: all 0.2s;">
+                            <i class="fas fa-not-equal"></i> Email Mismatch allocation data
+                        </button>
                     </div>
 
                     <!-- ========== AGENT ALLOCATION TAB ========== -->
@@ -5886,6 +5902,191 @@ HTML_TEMPLATE = """
                         </form>
                     </div>
                     </div><!-- end email-pending-tab-content -->
+
+                    <!-- ========== EMAIL MISMATCH ALLOCATION TAB ========== -->
+                    <div id="email-mismatch-tab-content" style="display: none;">
+                    <div class="section" style="margin-bottom: 20px; padding: 14px 18px; background: #fffbea; border: 1px solid #e6d89c; border-radius: 8px; font-size: 13px; color: #664d03;">
+                        Upload a staff file with <strong>Agent Name</strong> and <strong>Email</strong>.
+                        Then upload an allocation workbook that has an <strong>Allocation</strong> sheet and a <strong>Work Done</strong> sheet.
+                        Rows are compared on <strong>(PMS) Patient ID</strong> + <strong>Insurance Type</strong>.
+                        Allocation rows missing from Work Done are sliced by agent so you can View and Send them.
+                    </div>
+                    <div id="mismatch-upload-status" style="margin-bottom: 20px;">
+                        {% with messages = get_flashed_messages(with_categories=true) %}
+                            {% if messages %}
+                                {% for category, message in messages %}
+                                    {% if 'mismatch' in message.lower() or 'work done' in message.lower() %}
+                                    <div class="alert alert-{{ category }}" style="padding: 12px 15px; border-radius: 6px; margin-bottom: 10px; {% if category == 'success' %}background: #d4edda; color: #155724; border: 1px solid #c3e6cb;{% elif category == 'error' %}background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb;{% else %}background: #d1ecf1; color: #0c5460; border: 1px solid #bee5eb;{% endif %}">
+                                        <i class="fas fa-{% if category == 'success' %}check-circle{% elif category == 'error' %}exclamation-circle{% else %}info-circle{% endif %}"></i> {{ message }}
+                                    </div>
+                                    {% endif %}
+                                {% endfor %}
+                            {% endif %}
+                        {% endwith %}
+                    </div>
+                    <div class="upload-grid">
+                        <div class="upload-card">
+                            <form action="/upload_email_mismatch_staff" method="post" enctype="multipart/form-data">
+                                <div class="form-group">
+                                    <input type="file" name="file" accept=".xlsx,.xls" required>
+                                </div>
+                                <button type="submit">📤 Upload Staff File</button>
+                            </form>
+                            {% if email_mismatch_staff_filename %}
+                            <div style="margin-top: 10px; padding: 8px; background: #e7f3ff; border-radius: 5px; font-size: 12px; color: #004085;">
+                                <i class="fas fa-check-circle"></i> Uploaded: {{ email_mismatch_staff_filename }}
+                            </div>
+                            {% endif %}
+                        </div>
+                        <div class="upload-card">
+                            <form action="/upload_email_mismatch_allocation" method="post" enctype="multipart/form-data">
+                                <div class="form-group">
+                                    <input type="file" name="file" accept=".xlsx,.xls" required>
+                                </div>
+                                <button type="submit">📤 Upload Allocation File</button>
+                            </form>
+                            {% if email_mismatch_allocation_filename %}
+                            <div style="margin-top: 10px; padding: 8px; background: #e7f3ff; border-radius: 5px; font-size: 12px; color: #004085;">
+                                <i class="fas fa-check-circle"></i> Uploaded: {{ email_mismatch_allocation_filename }}
+                            </div>
+                            {% endif %}
+                        </div>
+                    </div>
+                    {% if email_mismatch_agents_list %}
+                    <div class="section" style="margin-top: 30px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
+                            <div>
+                                <h3 style="margin: 0;">📋 Missing Allocation Rows by Agent</h3>
+                                <p style="color: #666; margin-top: 5px; margin-bottom: 0;">These (PMS) Patient ID + Insurance Type combinations are in Allocation but not in Work Done.</p>
+                            </div>
+                            <button type="button" id="mismatch-send-all-btn" onclick="sendEmailMismatchToAllAgents()" style="background: linear-gradient(135deg, #e74c3c, #c0392b); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600;">
+                                <i class="fas fa-paper-plane"></i> Send All
+                            </button>
+                        </div>
+                        <div style="overflow-x: auto;">
+                            <table style="width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                                <thead>
+                                    <tr style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white;">
+                                        <th style="padding: 12px 15px; text-align: left; font-weight: 600;">Agent Name</th>
+                                        <th style="padding: 12px 15px; text-align: left; font-weight: 600;">Email ID</th>
+                                        <th style="padding: 12px 15px; text-align: center; font-weight: 600;">Missing Rows</th>
+                                        <th style="padding: 12px 15px; text-align: center; font-weight: 600;">Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {% for agent in email_mismatch_agents_list %}
+                                    <tr style="border-bottom: 1px solid #e9ecef;">
+                                        <td style="padding: 12px 15px;">{{ agent.agent_name }}</td>
+                                        <td style="padding: 12px 15px;">
+                                            {% if agent.email_id %}
+                                                {{ agent.email_id }}
+                                            {% else %}
+                                                <span style="color: #999; font-style: italic;">No email found</span>
+                                            {% endif %}
+                                        </td>
+                                        <td style="padding: 12px 15px; text-align: center;">{{ agent.row_count }}</td>
+                                        <td style="padding: 12px 15px; text-align: center;">
+                                            <div style="display: flex; gap: 8px; justify-content: center; align-items: center;">
+                                                <button type="button" onclick="viewEmailMismatchAgent('{{ agent.agent_name }}')" style="background: linear-gradient(135deg, #3498db, #2980b9); color: white; border: none; padding: 8px 16px; border-radius: 5px; cursor: pointer; font-size: 13px; font-weight: 600;">
+                                                    <i class="fas fa-eye"></i> View
+                                                </button>
+                                                {% if agent.email_id %}
+                                                {% set mismatch_agent_id = agent.agent_name|replace(' ', '_')|replace("'", '') %}
+                                                <button type="button" id="mismatch-send-btn-{{ mismatch_agent_id }}" onclick="sendEmailMismatchToAgent('{{ agent.agent_name }}', '{{ agent.email_id }}', this)" {% if agent.agent_name in email_mismatch_sent %}disabled style="background: #95a5a6; color: white; border: none; padding: 8px 16px; border-radius: 5px; cursor: not-allowed; font-size: 13px; font-weight: 600;"{% else %}style="background: linear-gradient(135deg, #27ae60, #2ecc71); color: white; border: none; padding: 8px 16px; border-radius: 5px; cursor: pointer; font-size: 13px; font-weight: 600;"{% endif %}>
+                                                    {% if agent.agent_name in email_mismatch_sent %}
+                                                    <i class="fas fa-check"></i> Already sent
+                                                    {% else %}
+                                                    <i class="fas fa-paper-plane"></i> Send
+                                                    {% endif %}
+                                                </button>
+                                                {% else %}
+                                                <span style="color: #999; font-size: 12px;">Upload staff file</span>
+                                                {% endif %}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div id="mismatch-send-status" style="margin-top: 15px;"></div>
+                    </div>
+                    {% if email_mismatch_pivot %}
+                    <div class="section" style="margin-top: 30px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
+                            <div>
+                                <h3 style="margin: 0;">📊 Mismatch Tracker Pivot</h3>
+                                <p style="color: #666; margin-top: 5px; margin-bottom: 0;">Only agents with an Email ID are included.</p>
+                            </div>
+                            <button type="button" id="mismatch-send-tracker-btn" onclick="sendEmailMismatchTracker()" {% if email_mismatch_tracker_sent %}disabled style="background: #95a5a6; color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: not-allowed; font-size: 14px; font-weight: 600;"{% else %}style="background: linear-gradient(135deg, #8e44ad, #6c3483); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600;"{% endif %}>
+                                {% if email_mismatch_tracker_sent %}
+                                <i class="fas fa-check"></i> Tracker already sent
+                                {% else %}
+                                <i class="fas fa-paper-plane"></i> Send Tracker
+                                {% endif %}
+                            </button>
+                        </div>
+                        <div style="overflow-x: auto; max-width: 520px;">
+                            <table style="width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                                <thead>
+                                    <tr style="background: #92d050; color: #000;">
+                                        <th style="padding: 12px 15px; text-align: left; font-weight: 700; border: 1px solid #808080;">Agent Name</th>
+                                        <th style="padding: 12px 15px; text-align: center; font-weight: 700; border: 1px solid #808080;">Count of Agent Name</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {% for row in email_mismatch_pivot %}
+                                    <tr style="border-bottom: 1px solid #e9ecef;">
+                                        <td style="padding: 12px 15px; border: 1px solid #808080;">{{ row.agent_name }}</td>
+                                        <td style="padding: 12px 15px; text-align: center; border: 1px solid #808080;">{{ row.count }}</td>
+                                    </tr>
+                                    {% endfor %}
+                                    <tr>
+                                        <td style="padding: 12px 15px; border: 1px solid #808080; font-weight: 700;">Grand Total</td>
+                                        <td style="padding: 12px 15px; text-align: center; border: 1px solid #808080; font-weight: 700;">{{ email_mismatch_pivot_total }}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div id="mismatch-tracker-send-status" style="margin-top: 15px;"></div>
+                    </div>
+                    {% endif %}
+                    {% elif email_mismatch_allocation_filename %}
+                    <div class="section" style="margin-top: 30px; padding: 16px; background: #d4edda; color: #155724; border-radius: 8px;">
+                        All Allocation rows were found in Work Done. Nothing to email.
+                    </div>
+                    {% endif %}
+                    <div id="mismatch-allocation-modal" style="display: none; position: fixed; z-index: 10000; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.5);">
+                        <div style="background-color: #fefefe; margin: 2% auto; padding: 0; border: none; border-radius: 10px; width: 90%; max-width: 1400px; max-height: 90vh; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.3);">
+                            <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; display: flex; justify-content: space-between; align-items: center;">
+                                <h2 style="margin: 0; font-size: 20px;"><i class="fas fa-user"></i> <span id="mismatch-modal-agent-name"></span> - Missing Allocation Rows</h2>
+                                <button onclick="closeMismatchAgentModal()" style="background: transparent; border: none; color: white; font-size: 28px; font-weight: bold; cursor: pointer; padding: 0; width: 30px; height: 30px;">&times;</button>
+                            </div>
+                            <div style="padding: 20px; max-height: calc(90vh - 120px); overflow-y: auto;">
+                                <div style="margin-bottom: 15px; display: flex; justify-content: space-between; align-items: center;">
+                                    <p style="margin: 5px 0; color: #666;"><strong>Total Rows:</strong> <span id="mismatch-modal-row-count">0</span></p>
+                                    <button onclick="downloadMismatchAgentExcel()" style="background: linear-gradient(135deg, #27ae60, #2ecc71); color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 600;">
+                                        <i class="fas fa-download"></i> Download Excel
+                                    </button>
+                                </div>
+                                <div style="overflow-x: auto;">
+                                    <table style="width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden;">
+                                        <thead id="mismatch-modal-table-head"></thead>
+                                        <tbody id="mismatch-modal-table-body"></tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="section" style="text-align: left; margin-top: 20px;">
+                        <form action="/reset_email_mismatch" method="post">
+                            <input type="hidden" name="current_menu" value="email-allocation">
+                            <button type="submit" class="process-btn" style="background: linear-gradient(135deg, #e74c3c, #c0392b);">
+                                <i class="fas fa-redo"></i> Reset Mismatch Email
+                            </button>
+                        </form>
+                    </div>
+                    </div><!-- end email-mismatch-tab-content -->
 
                 </div>
                 
@@ -8100,10 +8301,13 @@ HTML_TEMPLATE = """
             var agentBtn = document.getElementById('email-tab-agent');
             var auditorBtn = document.getElementById('email-tab-auditor');
             var pendingBtn = document.getElementById('email-tab-pending');
+            var mismatchTab = document.getElementById('email-mismatch-tab-content');
+            var mismatchBtn = document.getElementById('email-tab-mismatch');
             var tabs = {
                 agent: { panel: agentTab, button: agentBtn },
                 auditor: { panel: auditorTab, button: auditorBtn },
-                pending: { panel: pendingTab, button: pendingBtn }
+                pending: { panel: pendingTab, button: pendingBtn },
+                mismatch: { panel: mismatchTab, button: mismatchBtn }
             };
             Object.keys(tabs).forEach(function(key) {
                 var item = tabs[key];
@@ -8118,7 +8322,7 @@ HTML_TEMPLATE = """
         (function() {
             var params = new URLSearchParams(window.location.search);
             var tab = params.get('tab');
-            if (tab === 'auditor' || tab === 'pending' || tab === 'pending-verification') {
+            if (tab === 'auditor' || tab === 'pending' || tab === 'pending-verification' || tab === 'mismatch') {
                 switchEmailTab(tab === 'pending-verification' ? 'pending' : tab);
             }
         })();
@@ -8249,6 +8453,269 @@ HTML_TEMPLATE = """
                     buttonElement.disabled = false;
                     buttonElement.style.cursor = 'pointer';
                     buttonElement.style.opacity = '1';
+                }
+                if (statusDiv) {
+                    statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + error.message + '</div>';
+                }
+            });
+        }
+
+        var currentViewingMismatchAgent = null;
+
+        function viewEmailMismatchAgent(agentName) {
+            currentViewingMismatchAgent = agentName;
+            var modal = document.getElementById('mismatch-allocation-modal');
+            document.getElementById('mismatch-modal-agent-name').textContent = agentName;
+            document.getElementById('mismatch-modal-table-head').innerHTML = '<tr><th colspan="100" style="padding:20px;text-align:center;"><i class="fas fa-spinner fa-spin"></i> Loading...</th></tr>';
+            document.getElementById('mismatch-modal-table-body').innerHTML = '';
+            document.getElementById('mismatch-modal-row-count').textContent = '0';
+            modal.style.display = 'block';
+            fetch('/get_email_mismatch_agent_data', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ agent_name: agentName })
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (data.success && data.rows && data.columns) {
+                    document.getElementById('mismatch-modal-row-count').textContent = data.rows.length;
+                    var headerHtml = '<tr>';
+                    data.columns.forEach(function(col) {
+                        headerHtml += '<th style="background-color:#92d050;color:#000;font-weight:700;text-align:center;padding:10px 12px;border:1px solid #808080;">' + col + '</th>';
+                    });
+                    headerHtml += '</tr>';
+                    document.getElementById('mismatch-modal-table-head').innerHTML = headerHtml;
+                    var bodyHtml = '';
+                    data.rows.forEach(function(row) {
+                        bodyHtml += '<tr style="border-bottom:1px solid #e9ecef;">';
+                        data.columns.forEach(function(col) {
+                            var value = row[col] !== null && row[col] !== undefined ? String(row[col]) : '';
+                            bodyHtml += '<td style="padding:12px 15px;">' + value + '</td>';
+                        });
+                        bodyHtml += '</tr>';
+                    });
+                    document.getElementById('mismatch-modal-table-body').innerHTML = bodyHtml;
+                } else {
+                    document.getElementById('mismatch-modal-table-head').innerHTML = '<tr><th colspan="100" style="padding:20px;text-align:center;color:#dc3545;">' + (data.error || 'Failed to load data') + '</th></tr>';
+                }
+            })
+            .catch(function(error) {
+                document.getElementById('mismatch-modal-table-head').innerHTML = '<tr><th colspan="100" style="padding:20px;text-align:center;color:#dc3545;">' + error.message + '</th></tr>';
+            });
+        }
+
+        function closeMismatchAgentModal() {
+            var modal = document.getElementById('mismatch-allocation-modal');
+            if (modal) modal.style.display = 'none';
+            currentViewingMismatchAgent = null;
+        }
+
+        function downloadMismatchAgentExcel() {
+            if (!currentViewingMismatchAgent) return;
+            fetch('/download_email_mismatch_agent_excel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ agent_name: currentViewingMismatchAgent })
+            })
+            .then(function(r) {
+                if (r.ok) return r.blob();
+                return r.json().then(function(d) { throw new Error(d.error || 'Download failed'); });
+            })
+            .then(function(blob) {
+                var url = window.URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = currentViewingMismatchAgent.replace(/\s+/g, '_') + '_mismatch_allocation.xlsx';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                window.URL.revokeObjectURL(url);
+            })
+            .catch(function(error) {
+                alert(error.message || 'Download failed');
+            });
+        }
+
+        function sendEmailMismatchToAgent(agentName, emailId, buttonElement) {
+            var statusDiv = document.getElementById('mismatch-send-status');
+            if (statusDiv) {
+                statusDiv.innerHTML = '<div style="color: #007bff; padding: 10px; background: #e7f3ff; border-radius: 5px;"><i class="fas fa-spinner fa-spin"></i> Sending mismatch allocation rows to ' + agentName + '... Please wait.</div>';
+            }
+            if (buttonElement) {
+                buttonElement.disabled = true;
+                buttonElement.style.cursor = 'not-allowed';
+                buttonElement.style.opacity = '0.6';
+            }
+            fetch('/send_email_mismatch_to_agent', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ agent_name: agentName, email_id: emailId })
+            })
+            .then(function(r) {
+                return r.text().then(function(text) {
+                    var data = {};
+                    try { data = text ? JSON.parse(text) : {}; } catch (e) {
+                        data = { success: false, error: text || ('Server returned HTTP ' + r.status) };
+                    }
+                    if (!r.ok && !data.error) {
+                        data.success = false;
+                        data.error = 'Server returned HTTP ' + r.status;
+                    }
+                    return data;
+                });
+            })
+            .then(function(data) {
+                if (data.success) {
+                    if (typeof showSnackbar === 'function') {
+                        showSnackbar('Email sent successfully to ' + agentName);
+                    }
+                    if (buttonElement) {
+                        buttonElement.disabled = true;
+                        buttonElement.style.background = '#95a5a6';
+                        buttonElement.style.cursor = 'not-allowed';
+                        buttonElement.style.opacity = '1';
+                        buttonElement.innerHTML = '<i class="fas fa-check"></i> Already sent';
+                    }
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<div style="color: #28a745; padding: 10px; background: #d4edda; border-radius: 5px;"><i class="fas fa-check-circle"></i> Successfully sent email to ' + agentName + ' (' + emailId + ').</div>';
+                    }
+                } else {
+                    if (buttonElement) {
+                        buttonElement.disabled = false;
+                        buttonElement.style.cursor = 'pointer';
+                        buttonElement.style.opacity = '1';
+                    }
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + (data.error || 'Failed to send email') + '</div>';
+                    }
+                }
+            })
+            .catch(function(error) {
+                if (buttonElement) {
+                    buttonElement.disabled = false;
+                    buttonElement.style.cursor = 'pointer';
+                    buttonElement.style.opacity = '1';
+                }
+                if (statusDiv) {
+                    statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + error.message + '</div>';
+                }
+            });
+        }
+
+        function sendEmailMismatchToAllAgents() {
+            var sendAllBtn = document.getElementById('mismatch-send-all-btn');
+            var statusDiv = document.getElementById('mismatch-send-status');
+            if (!confirm('Are you sure you want to send mismatch emails to ALL agents? This may take a few minutes.')) {
+                return;
+            }
+            if (sendAllBtn) {
+                sendAllBtn.disabled = true;
+                sendAllBtn.style.cursor = 'not-allowed';
+                sendAllBtn.style.opacity = '0.6';
+                sendAllBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...';
+            }
+            if (statusDiv) {
+                statusDiv.innerHTML = '<div style="color: #007bff; padding: 10px; background: #e7f3ff; border-radius: 5px;"><i class="fas fa-spinner fa-spin"></i> Sending mismatch emails to all agents... Please wait.</div>';
+            }
+            fetch('/send_email_mismatch_to_all_agents', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({})
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (data.success) {
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<div style="color: #28a745; padding: 15px; background: #d4edda; border-radius: 5px; margin-bottom: 10px;"><i class="fas fa-check-circle"></i> <strong>Bulk email sending completed!</strong><br>' + data.message + '</div>';
+                    }
+                    if (typeof showSnackbar === 'function') {
+                        showSnackbar('Bulk email sending completed: ' + data.message);
+                    }
+                    if (data.results && data.results.success) {
+                        data.results.success.forEach(function(item) {
+                            var agentId = item.agent_name.replace(/\s+/g, '_').replace(/'/g, '');
+                            var sendBtn = document.getElementById('mismatch-send-btn-' + agentId);
+                            if (sendBtn) {
+                                sendBtn.disabled = true;
+                                sendBtn.style.background = '#95a5a6';
+                                sendBtn.style.cursor = 'not-allowed';
+                                sendBtn.style.opacity = '1';
+                                sendBtn.innerHTML = '<i class="fas fa-check"></i> Already sent';
+                            }
+                        });
+                    }
+                    setTimeout(function() { window.location.reload(); }, 3000);
+                } else if (statusDiv) {
+                    statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + (data.error || 'Failed to send emails') + '</div>';
+                }
+                if (sendAllBtn) {
+                    sendAllBtn.disabled = false;
+                    sendAllBtn.style.cursor = 'pointer';
+                    sendAllBtn.style.opacity = '1';
+                    sendAllBtn.innerHTML = '<i class="fas fa-paper-plane"></i> Send All';
+                }
+            })
+            .catch(function(error) {
+                if (statusDiv) {
+                    statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + error.message + '</div>';
+                }
+                if (sendAllBtn) {
+                    sendAllBtn.disabled = false;
+                    sendAllBtn.style.cursor = 'pointer';
+                    sendAllBtn.style.opacity = '1';
+                    sendAllBtn.innerHTML = '<i class="fas fa-paper-plane"></i> Send All';
+                }
+            });
+        }
+
+        function sendEmailMismatchTracker() {
+            var sendBtn = document.getElementById('mismatch-send-tracker-btn');
+            var statusDiv = document.getElementById('mismatch-tracker-send-status');
+            if (sendBtn) {
+                sendBtn.disabled = true;
+                sendBtn.style.cursor = 'not-allowed';
+                sendBtn.style.opacity = '0.6';
+            }
+            if (statusDiv) {
+                statusDiv.innerHTML = '<div style="color: #007bff; padding: 10px; background: #e7f3ff; border-radius: 5px;"><i class="fas fa-spinner fa-spin"></i> Sending mismatch tracker... Please wait.</div>';
+            }
+            fetch('/send_email_mismatch_tracker', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({})
+            })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (data.success) {
+                    if (typeof showSnackbar === 'function') {
+                        showSnackbar(data.message || 'Tracker sent');
+                    }
+                    if (sendBtn) {
+                        sendBtn.disabled = true;
+                        sendBtn.style.background = '#95a5a6';
+                        sendBtn.style.cursor = 'not-allowed';
+                        sendBtn.style.opacity = '1';
+                        sendBtn.innerHTML = '<i class="fas fa-check"></i> Tracker already sent';
+                    }
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<div style="color: #28a745; padding: 10px; background: #d4edda; border-radius: 5px;"><i class="fas fa-check-circle"></i> ' + (data.message || 'Tracker sent') + '</div>';
+                    }
+                } else {
+                    if (sendBtn) {
+                        sendBtn.disabled = false;
+                        sendBtn.style.cursor = 'pointer';
+                        sendBtn.style.opacity = '1';
+                    }
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + (data.error || 'Failed to send tracker') + '</div>';
+                    }
+                }
+            })
+            .catch(function(error) {
+                if (sendBtn) {
+                    sendBtn.disabled = false;
+                    sendBtn.style.cursor = 'pointer';
+                    sendBtn.style.opacity = '1';
                 }
                 if (statusDiv) {
                     statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Error: ' + error.message + '</div>';
@@ -13793,6 +14260,185 @@ def _normalize_insurance_type_value(value):
     if text in {"PRIMARY", "SECONDARY"}:
         return text
     return ""
+
+
+def _mismatch_insurance_type_key(value):
+    if pd.isna(value):
+        return ""
+    return str(value).strip().upper()
+
+
+def _email_mismatch_compare_key(patient_id, insurance_type):
+    pid = _normalize_patient_id_value(patient_id)
+    if not pid:
+        return None
+    return (pid, _mismatch_insurance_type_key(insurance_type))
+
+
+def _detect_agent_name_column(df):
+    if df is None or not hasattr(df, "columns"):
+        return None
+    for col in df.columns:
+        key = str(col).strip().lower()
+        if "agent" in key and "name" in key:
+            return col
+    return None
+
+
+def _detect_staff_email_column(df):
+    if df is None or not hasattr(df, "columns"):
+        return None
+    exact = email_id = any_email = None
+    for col in df.columns:
+        key = str(col).strip().lower()
+        if key == "email":
+            exact = col
+        elif "email" in key and "id" in key:
+            email_id = col
+        elif "email" in key and any_email is None:
+            any_email = col
+    return exact or email_id or any_email
+
+
+def _find_named_sheet(sheets, *wanted_names):
+    wanted = {str(name).strip().lower() for name in wanted_names}
+    for sheet_name, df in (sheets or {}).items():
+        if str(sheet_name).strip().lower() in wanted:
+            return sheet_name, df
+    return None, None
+
+
+def build_email_mismatch_slices(allocation_df, work_done_df):
+    """
+    Keep Allocation rows whose (PMS) Patient ID + Insurance Type is not
+    present on the Work Done sheet. Group those rows by Agent Name.
+    """
+    if allocation_df is None or work_done_df is None:
+        raise ValueError("Both Allocation and Work Done sheets are required.")
+
+    pid_alloc = _detect_pms_patient_id_column(allocation_df)
+    type_alloc = _detect_insurance_type_column(allocation_df)
+    if not pid_alloc or not type_alloc:
+        raise ValueError(
+            "Allocation sheet must include '(PMS) Patient ID' and 'Insurance Type'."
+        )
+    pid_work = _detect_pms_patient_id_column(work_done_df)
+    type_work = _detect_insurance_type_column(work_done_df)
+    if not pid_work or not type_work:
+        raise ValueError(
+            "Work Done sheet must include '(PMS) Patient ID' and 'Insurance Type'."
+        )
+    agent_col = _detect_agent_name_column(allocation_df)
+    if not agent_col:
+        raise ValueError("Allocation sheet must include an 'Agent Name' column.")
+
+    work_keys = set()
+    for idx in work_done_df.index:
+        key = _email_mismatch_compare_key(
+            work_done_df.at[idx, pid_work], work_done_df.at[idx, type_work]
+        )
+        if key:
+            work_keys.add(key)
+
+    keep_indexes = []
+    for idx in allocation_df.index:
+        key = _email_mismatch_compare_key(
+            allocation_df.at[idx, pid_alloc], allocation_df.at[idx, type_alloc]
+        )
+        if key and key not in work_keys:
+            keep_indexes.append(idx)
+
+    missing_df = allocation_df.loc[keep_indexes].copy()
+    rows_by_agent = {}
+    names = missing_df[agent_col].fillna("").astype(str).str.strip()
+    for agent_name, group in missing_df.groupby(names, sort=False):
+        if not agent_name:
+            continue
+        rows_by_agent[agent_name] = group.copy()
+    return missing_df, rows_by_agent, agent_col
+
+
+def build_email_mismatch_pivot(agents_list):
+    """Pivot of Agent Name / count, only for agents that have an email id."""
+    rows = []
+    for agent in agents_list or []:
+        email_id = str(agent.get("email_id") or "").strip()
+        if not email_id:
+            continue
+        rows.append(
+            {
+                "agent_name": agent.get("agent_name"),
+                "count": int(agent.get("row_count") or 0),
+            }
+        )
+    return rows
+
+
+def build_email_mismatch_pivot_html(pivot_rows):
+    total = sum(int(row.get("count") or 0) for row in pivot_rows or [])
+    body_rows = []
+    for row in pivot_rows or []:
+        body_rows.append(
+            "<tr>"
+            f"<td style='padding:8px 12px;border:1px solid #808080;'>{html.escape(str(row.get('agent_name') or ''))}</td>"
+            f"<td style='padding:8px 12px;border:1px solid #808080;text-align:center;'>{int(row.get('count') or 0)}</td>"
+            "</tr>"
+        )
+    body_rows.append(
+        "<tr>"
+        "<td style='padding:8px 12px;border:1px solid #808080;font-weight:700;'>Grand Total</td>"
+        f"<td style='padding:8px 12px;border:1px solid #808080;text-align:center;font-weight:700;'>{total}</td>"
+        "</tr>"
+    )
+    return (
+        "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:13px;'>"
+        "<thead><tr>"
+        "<th style='padding:8px 12px;border:1px solid #808080;background:#92d050;'>Agent Name</th>"
+        "<th style='padding:8px 12px;border:1px solid #808080;background:#92d050;'>Count of Agent Name</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table>"
+    )
+
+
+def _refresh_email_mismatch_agent_list():
+    global email_mismatch_agents_list, email_mismatch_rows_by_agent
+    global email_mismatch_staff_details, email_mismatch_pivot, email_mismatch_pivot_total
+    email_mismatch_agents_list = []
+    staff_map = {}
+    for staff in email_mismatch_staff_details or []:
+        name = str(staff.get("agent_name") or "").strip()
+        if name:
+            staff_map[name.lower()] = staff.get("email_id")
+    for name in sorted((email_mismatch_rows_by_agent or {}).keys()):
+        rows = email_mismatch_rows_by_agent[name]
+        email_mismatch_agents_list.append(
+            {
+                "agent_name": name,
+                "email_id": staff_map.get(name.lower()),
+                "row_count": int(len(rows)),
+            }
+        )
+    email_mismatch_pivot = build_email_mismatch_pivot(email_mismatch_agents_list)
+    email_mismatch_pivot_total = sum(int(row.get("count") or 0) for row in email_mismatch_pivot)
+
+
+def _email_mismatch_rows_for_agent(agent_name):
+    wanted = str(agent_name or "").strip().lower()
+    if not wanted:
+        return None
+    for name, rows in (email_mismatch_rows_by_agent or {}).items():
+        if str(name).strip().lower() == wanted:
+            return rows
+    return None
+
+
+def _email_mismatch_lookup_email(agent_name):
+    wanted = str(agent_name or "").strip().lower()
+    for staff in email_mismatch_staff_details or []:
+        if str(staff.get("agent_name") or "").strip().lower() == wanted:
+            return staff.get("email_id")
+    return None
 
 
 def _keep_primary_secondary_patient_pairs_together(
@@ -24806,6 +25452,9 @@ def index():
     global auditor_email_allocation_data, auditor_email_allocation_filename, auditor_email_agents_list, auditor_email_sent
     global pending_pdf_datasets, pending_excel_sources
     global pending_agent_staff_filename, pending_verification_agents, pending_verification_sent
+    global email_mismatch_staff_filename, email_mismatch_allocation_filename
+    global email_mismatch_agents_list, email_mismatch_pivot, email_mismatch_pivot_total
+    global email_mismatch_sent, email_mismatch_tracker_sent
     global tracker_data, tracker_filename, tracker_file_ready
     global nh_bv_tracker_data, nh_bv_tracker_filename, nh_bv_tracker_file_ready
     global imagen_qc_tracker_data, imagen_qc_tracker_filename, imagen_qc_tracker_file_ready
@@ -24951,6 +25600,13 @@ def index():
         pending_verification_sent=list(pending_verification_sent)
         if pending_verification_sent
         else [],
+        email_mismatch_staff_filename=email_mismatch_staff_filename,
+        email_mismatch_allocation_filename=email_mismatch_allocation_filename,
+        email_mismatch_agents_list=email_mismatch_agents_list,
+        email_mismatch_pivot=email_mismatch_pivot,
+        email_mismatch_pivot_total=email_mismatch_pivot_total,
+        email_mismatch_sent=list(email_mismatch_sent) if email_mismatch_sent else [],
+        email_mismatch_tracker_sent=email_mismatch_tracker_sent,
         tracker_file_ready=(
             tracker_file_ready if "tracker_file_ready" in globals() else False
         ),
@@ -26413,6 +27069,338 @@ def reset_pending_verification():
     pending_verification_sent = set()
     flash("Pending verification has been reset.", "success")
     return redirect(PENDING_VERIFICATION_REDIRECT)
+
+
+EMAIL_MISMATCH_REDIRECT = "/?menu=email-allocation&tab=mismatch"
+EMAIL_MISMATCH_TRACKER_RECIPIENTS = [
+    "Rafiks77@gmail.com",
+    "shaji.mon.mnc@gmail.com",
+    "mushtak.memon.mnc@gmail.com",
+    "shabbar.khan.mnc@gmail.com",
+    "javed.mulani.mnc@gmail.com",
+    "suhail.ahmed.mnc@gmail.com",
+]
+
+
+def _write_email_mismatch_excel(agent_name, agent_rows):
+    temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    sheet_name = re.sub(r"[\\/*?:\[\]]", "_", agent_name)[:31] or "Mismatch"
+    with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
+        agent_rows.to_excel(writer, sheet_name=sheet_name, index=False)
+    return temp_fd, temp_path, sheet_name
+
+
+@app.route("/upload_email_mismatch_staff", methods=["POST"])
+@admin_required
+def upload_email_mismatch_staff():
+    global email_mismatch_staff_details, email_mismatch_staff_filename, email_mismatch_sent
+    global email_mismatch_tracker_sent
+    if "file" not in request.files:
+        flash("No mismatch staff file provided.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    file = request.files["file"]
+    original_name = file.filename or ""
+    if not original_name:
+        flash("No mismatch staff file selected.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    if not original_name.lower().endswith((".xlsx", ".xls")):
+        flash("Mismatch staff file must be an Excel file.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    tmp_path = None
+    try:
+        suffix = os.path.splitext(secure_filename(original_name) or "upload.xlsx")[1]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = tmp.name
+            file.save(tmp_path)
+        df = pd.read_excel(tmp_path, sheet_name=0, parse_dates=False)
+        agent_col = _detect_agent_name_column(df)
+        email_col = _detect_staff_email_column(df)
+        if not agent_col:
+            flash("Mismatch staff file must include an 'Agent Name' column.", "error")
+            return redirect(EMAIL_MISMATCH_REDIRECT)
+        if not email_col:
+            flash("Mismatch staff file must include an 'Email' or 'Email id' column.", "error")
+            return redirect(EMAIL_MISMATCH_REDIRECT)
+        staff = []
+        for _, row in df.iterrows():
+            agent_name = str(row[agent_col]).strip() if pd.notna(row[agent_col]) else ""
+            email_id = str(row[email_col]).strip() if pd.notna(row[email_col]) else ""
+            if agent_name and email_id:
+                staff.append({"agent_name": agent_name, "email_id": email_id})
+        if not staff:
+            flash("Mismatch staff file uploaded but no Agent Name / Email rows were found.", "error")
+            return redirect(EMAIL_MISMATCH_REDIRECT)
+        email_mismatch_staff_details = staff
+        email_mismatch_staff_filename = original_name
+        email_mismatch_sent = set()
+        email_mismatch_tracker_sent = False
+        _refresh_email_mismatch_agent_list()
+        flash(
+            f"Mismatch staff file uploaded. Loaded {len(staff)} agent email(s).",
+            "success",
+        )
+    except Exception as exc:
+        flash(f"Error reading mismatch staff file: {exc}", "error")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    return redirect(EMAIL_MISMATCH_REDIRECT)
+
+
+@app.route("/upload_email_mismatch_allocation", methods=["POST"])
+@admin_required
+def upload_email_mismatch_allocation():
+    global email_mismatch_allocation_filename, email_mismatch_missing_df
+    global email_mismatch_rows_by_agent, email_mismatch_sent
+    global email_mismatch_tracker_sent
+    if "file" not in request.files:
+        flash("No mismatch allocation file provided.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    file = request.files["file"]
+    original_name = file.filename or ""
+    if not original_name:
+        flash("No mismatch allocation file selected.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    if not original_name.lower().endswith((".xlsx", ".xls")):
+        flash("Mismatch allocation file must be an Excel file.", "error")
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    tmp_path = None
+    try:
+        suffix = os.path.splitext(secure_filename(original_name) or "upload.xlsx")[1]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = tmp.name
+            file.save(tmp_path)
+        sheets = pd.read_excel(tmp_path, sheet_name=None, parse_dates=False)
+        _alloc_name, allocation_df = _find_named_sheet(sheets, "Allocation")
+        _work_name, work_done_df = _find_named_sheet(sheets, "Work Done")
+        if allocation_df is None or work_done_df is None:
+            flash(
+                "Mismatch allocation file must include both an 'Allocation' sheet and a 'Work Done' sheet.",
+                "error",
+            )
+            return redirect(EMAIL_MISMATCH_REDIRECT)
+        missing_df, rows_by_agent, _agent_col = build_email_mismatch_slices(
+            allocation_df, work_done_df
+        )
+        email_mismatch_missing_df = missing_df
+        email_mismatch_rows_by_agent = rows_by_agent
+        email_mismatch_allocation_filename = original_name
+        email_mismatch_sent = set()
+        email_mismatch_tracker_sent = False
+        _refresh_email_mismatch_agent_list()
+        flash(
+            f"Mismatch allocation file uploaded. "
+            f"{len(missing_df)} Allocation row(s) were not found in Work Done "
+            f"across {len(rows_by_agent)} agent(s).",
+            "success",
+        )
+    except Exception as exc:
+        flash(f"Error reading mismatch allocation file: {exc}", "error")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    return redirect(EMAIL_MISMATCH_REDIRECT)
+
+
+@app.route("/get_email_mismatch_agent_data", methods=["POST"])
+@admin_required
+def get_email_mismatch_agent_data():
+    payload = request.get_json(silent=True) or {}
+    agent_name = str(payload.get("agent_name") or "").strip()
+    agent_rows = _email_mismatch_rows_for_agent(agent_name)
+    if agent_rows is None or len(agent_rows) == 0:
+        return jsonify({"success": False, "error": "No missing mismatch rows for this agent"})
+    columns = [str(col) for col in agent_rows.columns]
+    rows = []
+    for _, row in agent_rows.iterrows():
+        item = {}
+        for col in agent_rows.columns:
+            val = row[col]
+            item[str(col)] = "" if pd.isna(val) else val
+        rows.append(item)
+    return jsonify({"success": True, "columns": columns, "rows": rows})
+
+
+@app.route("/download_email_mismatch_agent_excel", methods=["POST"])
+@admin_required
+def download_email_mismatch_agent_excel():
+    payload = request.get_json(silent=True) or {}
+    agent_name = str(payload.get("agent_name") or "").strip()
+    agent_rows = _email_mismatch_rows_for_agent(agent_name)
+    if agent_rows is None or len(agent_rows) == 0:
+        return jsonify({"success": False, "error": "No missing mismatch rows for this agent"}), 404
+    temp_fd, temp_path, _sheet = _write_email_mismatch_excel(agent_name, agent_rows)
+    try:
+        safe_name = re.sub(r"[^\w\-]+", "_", agent_name).strip("_") or "agent"
+        return send_file(
+            temp_path,
+            as_attachment=True,
+            download_name=f"{safe_name}_mismatch_allocation_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    finally:
+        os.close(temp_fd)
+
+
+def _send_email_mismatch_to_one_agent(agent_name, email_id):
+    agent_rows = _email_mismatch_rows_for_agent(agent_name)
+    if agent_rows is None or len(agent_rows) == 0:
+        return False, f"No missing mismatch rows for agent '{agent_name}'"
+    if not email_id:
+        email_id = _email_mismatch_lookup_email(agent_name) or ""
+    if not email_id:
+        return False, "Email ID is required. Upload the mismatch staff file first."
+    temp_fd, temp_path, _sheet = _write_email_mismatch_excel(agent_name, agent_rows)
+    try:
+        with open(temp_path, "rb") as handle:
+            excel_bytes = io.BytesIO(handle.read())
+        html_content = f"""
+            <html>
+            <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+                <h2>Email Mismatch Allocation Data - {html.escape(agent_name)}</h2>
+                <p>Dear {html.escape(agent_name)},</p>
+                <p>These Allocation rows were not found in Work Done and are attached to this email.</p>
+                <p><strong>Total Rows:</strong> {len(agent_rows)}</p>
+                <p>Please review the attached Excel file.</p>
+                <p>Best regards,<br>Allocation System</p>
+            </body>
+            </html>
+            """
+        safe_name = re.sub(r"[^\w\-]+", "_", agent_name).strip("_") or "agent"
+        today_date = get_ist_today_date_str()
+        success, message = send_email_with_resend(
+            to_email=email_id,
+            subject=f"Email Mismatch Allocation Data - {agent_name} - {today_date}",
+            html_content=html_content,
+            attachment_data=excel_bytes,
+            attachment_filename=f"{safe_name}_mismatch_allocation_{datetime.now().strftime('%Y%m%d')}.xlsx",
+        )
+        if success:
+            email_mismatch_sent.add(agent_name)
+            record_allocation_outbound_send(
+                "email_mismatch_allocation",
+                agent_name,
+                email_id,
+                agent_id_hint=None,
+            )
+            return True, f"Email sent successfully to {agent_name}"
+        return False, message
+    except Exception as exc:
+        return False, f"Error sending email: {exc}"
+    finally:
+        os.close(temp_fd)
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+@app.route("/send_email_mismatch_to_agent", methods=["POST"])
+@admin_required
+def send_email_mismatch_to_agent():
+    payload = request.get_json(silent=True) or {}
+    agent_name = str(payload.get("agent_name") or "").strip()
+    email_id = str(payload.get("email_id") or "").strip()
+    if not agent_name:
+        return jsonify({"success": False, "error": "Agent name is required"})
+    success, message = _send_email_mismatch_to_one_agent(agent_name, email_id)
+    if success:
+        return jsonify({"success": True, "message": message})
+    return jsonify({"success": False, "error": message})
+
+
+@app.route("/send_email_mismatch_to_all_agents", methods=["POST"])
+@admin_required
+def send_email_mismatch_to_all_agents():
+    if not email_mismatch_agents_list:
+        return jsonify({"success": False, "error": "No mismatch agents to email"})
+    results = {"success": [], "failed": [], "skipped": []}
+    for agent in email_mismatch_agents_list:
+        agent_name = agent.get("agent_name")
+        email_id = agent.get("email_id")
+        if agent_name in email_mismatch_sent:
+            results["skipped"].append(
+                {"agent_name": agent_name, "reason": "Email already sent"}
+            )
+            continue
+        if not email_id:
+            results["skipped"].append(
+                {"agent_name": agent_name, "reason": "No email ID found"}
+            )
+            continue
+        success, message = _send_email_mismatch_to_one_agent(agent_name, email_id)
+        if success:
+            results["success"].append({"agent_name": agent_name, "email": email_id})
+        else:
+            results["failed"].append({"agent_name": agent_name, "reason": message})
+    total = len(email_mismatch_agents_list)
+    summary = (
+        f"Sent: {len(results['success'])}, Failed: {len(results['failed'])}, "
+        f"Skipped: {len(results['skipped'])} out of {total} agents"
+    )
+    return jsonify({"success": True, "message": summary, "results": results})
+
+
+@app.route("/send_email_mismatch_tracker", methods=["POST"])
+@admin_required
+def send_email_mismatch_tracker():
+    global email_mismatch_tracker_sent, email_mismatch_pivot
+    pivot_rows = email_mismatch_pivot or build_email_mismatch_pivot(
+        email_mismatch_agents_list
+    )
+    if not pivot_rows:
+        return jsonify(
+            {
+                "success": False,
+                "error": "No mismatch tracker rows. Only agents with an Email ID are included.",
+            }
+        )
+    table_html = build_email_mismatch_pivot_html(pivot_rows)
+    today_date = get_ist_today_date_str()
+    html_content = f"""
+            <html>
+            <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+                <h2>Email Mismatch Allocation Tracker - {today_date}</h2>
+                <p>This pivot includes only agents whose Email ID is present.</p>
+                {table_html}
+                <p>Best regards,<br>Allocation System</p>
+            </body>
+            </html>
+            """
+    recipients = list(EMAIL_MISMATCH_TRACKER_RECIPIENTS)
+    success, message = send_email_with_resend(
+        to_email=recipients,
+        subject=f"Email Mismatch Allocation Tracker - {today_date}",
+        html_content=html_content,
+    )
+    if success:
+        email_mismatch_tracker_sent = True
+        return jsonify(
+            {
+                "success": True,
+                "message": f"Tracker sent to {', '.join(recipients)}",
+            }
+        )
+    return jsonify({"success": False, "error": message})
+
+
+@app.route("/reset_email_mismatch", methods=["POST"])
+@admin_required
+def reset_email_mismatch():
+    global email_mismatch_staff_details, email_mismatch_staff_filename
+    global email_mismatch_allocation_filename, email_mismatch_missing_df
+    global email_mismatch_rows_by_agent, email_mismatch_agents_list, email_mismatch_sent
+    global email_mismatch_pivot, email_mismatch_pivot_total, email_mismatch_tracker_sent
+    email_mismatch_staff_details = None
+    email_mismatch_staff_filename = None
+    email_mismatch_allocation_filename = None
+    email_mismatch_missing_df = None
+    email_mismatch_rows_by_agent = None
+    email_mismatch_agents_list = None
+    email_mismatch_pivot = None
+    email_mismatch_pivot_total = 0
+    email_mismatch_sent = set()
+    email_mismatch_tracker_sent = False
+    flash("Email mismatch allocation has been reset.", "success")
+    return redirect(EMAIL_MISMATCH_REDIRECT)
 
 
 ## ========== AUDITOR EMAIL ALLOCATION ROUTES ==========

@@ -5971,9 +5971,16 @@ HTML_TEMPLATE = """
                                 <h3 style="margin: 0;">📋 Missing Allocation Rows by Agent</h3>
                                 <p style="color: #666; margin-top: 5px; margin-bottom: 0;">These (PMS) Patient ID + Insurance Type combinations are in Allocation but not in Work Done.</p>
                             </div>
-                            <button type="button" id="mismatch-send-all-btn" onclick="sendEmailMismatchToAllAgents()" style="background: linear-gradient(135deg, #e74c3c, #c0392b); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600;">
-                                <i class="fas fa-paper-plane"></i> Send All
-                            </button>
+                            <div style="display: flex; gap: 10px; align-items: center;">
+                                <form action="/download_email_mismatch_consolidated" method="post" style="margin: 0;">
+                                    <button type="submit" style="background: linear-gradient(135deg, #27ae60, #2ecc71); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600;">
+                                        <i class="fas fa-download"></i> Download Consolidated
+                                    </button>
+                                </form>
+                                <button type="button" id="mismatch-send-all-btn" onclick="sendEmailMismatchToAllAgents()" style="background: linear-gradient(135deg, #e74c3c, #c0392b); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600;">
+                                    <i class="fas fa-paper-plane"></i> Send All
+                                </button>
+                            </div>
                         </div>
                         <div style="overflow-x: auto;">
                             <table style="width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
@@ -14408,6 +14415,45 @@ def build_email_mismatch_slices(allocation_df, work_done_df):
             continue
         rows_by_agent[agent_name] = group.copy()
     return missing_df, rows_by_agent, agent_col
+
+
+def build_email_mismatch_consolidated(agents_list, rows_by_agent):
+    """
+    Build the emailed mismatch workbook: one combined slice plus the tracker.
+    Only agents with an Email ID are included (same set as Send All / Send Tracker).
+    """
+    emailed = [
+        agent
+        for agent in (agents_list or [])
+        if str(agent.get("email_id") or "").strip()
+    ]
+    frames = []
+    for agent in emailed:
+        wanted = str(agent.get("agent_name") or "").strip().lower()
+        if not wanted:
+            continue
+        for name, rows in (rows_by_agent or {}).items():
+            if str(name).strip().lower() == wanted and rows is not None and len(rows):
+                frames.append(rows.copy())
+                break
+    combined = (
+        pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    )
+    pivot_rows = build_email_mismatch_pivot(emailed)
+    tracker_rows = [
+        {
+            "Agent Name": row.get("agent_name"),
+            "Count of Agent Name": int(row.get("count") or 0),
+        }
+        for row in pivot_rows
+    ]
+    total = sum(item["Count of Agent Name"] for item in tracker_rows)
+    if tracker_rows:
+        tracker_rows.append(
+            {"Agent Name": "Grand Total", "Count of Agent Name": total}
+        )
+    tracker = pd.DataFrame(tracker_rows)
+    return combined, tracker
 
 
 def build_email_mismatch_pivot(agents_list):
@@ -27314,6 +27360,35 @@ def download_email_mismatch_agent_excel():
             temp_path,
             as_attachment=True,
             download_name=f"{safe_name}_mismatch_allocation_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    finally:
+        os.close(temp_fd)
+
+
+@app.route("/download_email_mismatch_consolidated", methods=["POST"])
+@admin_required
+def download_email_mismatch_consolidated():
+    combined, tracker = build_email_mismatch_consolidated(
+        email_mismatch_agents_list, email_mismatch_rows_by_agent
+    )
+    if combined.empty and tracker.empty:
+        flash(
+            "No emailed mismatch rows to download. Upload a staff file so agents have Email IDs.",
+            "error",
+        )
+        return redirect(EMAIL_MISMATCH_REDIRECT)
+    temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
+    try:
+        with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
+            if not combined.empty:
+                combined.to_excel(writer, sheet_name="Consolidated", index=False)
+            if not tracker.empty:
+                tracker.to_excel(writer, sheet_name="Tracker", index=False)
+        return send_file(
+            temp_path,
+            as_attachment=True,
+            download_name=f"mismatch_allocation_consolidated_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     finally:

@@ -2845,6 +2845,7 @@ EMAIL_AGENT_ALLOCATION_CHANNELS = {
     "ev": (EVAgentFile, "EV allocation — EV"),
     "dental_bv": (DentalBVAgentFile, "Dental BV allocation — Dental BV"),
     "nh": (NHFile, "NH allocation — NH"),
+    "general": (None, "General allocation"),
 }
 
 _last_management_outbound_digest_ist_date = None
@@ -2885,7 +2886,8 @@ def _outbound_upload_models():
         "auditor_email_allocation": QCPFile,
     }
     for slug, (model, _label) in EMAIL_AGENT_ALLOCATION_CHANNELS.items():
-        m[f"email_agent_{slug}"] = model
+        if model is not None:
+            m[f"email_agent_{slug}"] = model
     return m
 
 
@@ -5427,8 +5429,18 @@ HTML_TEMPLATE = """
                                 <option value="ev">EV allocation → EV</option>
                                 <option value="dental_bv">Dental BV allocation → Dental BV</option>
                                 <option value="nh">NH allocation → NH</option>
+                                <option value="general">General Allocation</option>
                             </optgroup>
                         </select>
+                        <div id="general-allocation-subject-wrap" style="display: none; margin-top: 14px;">
+                            <label for="general-allocation-subject" style="font-weight: 600; display: block; margin-bottom: 8px;">
+                                Email subject <span style="color:#856404;">(General Allocation)</span>
+                            </label>
+                            <input type="text" id="general-allocation-subject" maxlength="200" placeholder="Type the email subject" style="width: min(640px, 100%); padding: 8px 12px; font-size: 14px; border-radius: 6px; border: 1px solid #ccc;">
+                            <p style="margin: 8px 0 0 0; font-size: 12px; color: #666;">
+                                This subject is used for every General Allocation email you send.
+                            </p>
+                        </div>
                         <p style="margin: 10px 0 0 0; font-size: 12px; color: #666;">
                             Imagen QC / Auditor emails use the <strong>Email Auditors</strong> tab (tracked separately).
                         </p>
@@ -8086,13 +8098,36 @@ HTML_TEMPLATE = """
         }
         
         var EMAIL_ALLOC_CHANNEL_STORAGE = 'emailAllocationOutboundChannel';
+        var EMAIL_ALLOC_GENERAL_SUBJECT_STORAGE = 'emailAllocationGeneralSubject';
         function getEmailAllocationChannel() {
             var sel = document.getElementById('email-allocation-channel');
             if (!sel) return 'imagen_day_shift';
             return sel.value || 'imagen_day_shift';
         }
+        function getGeneralAllocationSubject() {
+            var input = document.getElementById('general-allocation-subject');
+            return input ? String(input.value || '').trim() : '';
+        }
+        function syncGeneralAllocationSubjectField() {
+            var wrap = document.getElementById('general-allocation-subject-wrap');
+            if (!wrap) return;
+            wrap.style.display = getEmailAllocationChannel() === 'general' ? 'block' : 'none';
+        }
+        function requireGeneralAllocationSubject() {
+            if (getEmailAllocationChannel() !== 'general') return true;
+            var subject = getGeneralAllocationSubject();
+            if (subject) return true;
+            var statusDiv = document.getElementById('email-send-status');
+            if (statusDiv) {
+                statusDiv.innerHTML = '<div style="color: #dc3545; padding: 10px; background: #f8d7da; border-radius: 5px;"><i class="fas fa-exclamation-circle"></i> Enter an email subject for General Allocation.</div>';
+            }
+            var input = document.getElementById('general-allocation-subject');
+            if (input) input.focus();
+            return false;
+        }
         function initEmailAllocationChannelSelect() {
             var sel = document.getElementById('email-allocation-channel');
+            var subjectInput = document.getElementById('general-allocation-subject');
             if (!sel) return;
             try {
                 var saved = localStorage.getItem(EMAIL_ALLOC_CHANNEL_STORAGE);
@@ -8104,12 +8139,25 @@ HTML_TEMPLATE = """
                         }
                     }
                 }
+                if (subjectInput) {
+                    var savedSubject = localStorage.getItem(EMAIL_ALLOC_GENERAL_SUBJECT_STORAGE);
+                    if (savedSubject) subjectInput.value = savedSubject;
+                }
             } catch (e) {}
+            syncGeneralAllocationSubjectField();
             sel.addEventListener('change', function() {
                 try {
                     localStorage.setItem(EMAIL_ALLOC_CHANNEL_STORAGE, sel.value);
                 } catch (e) {}
+                syncGeneralAllocationSubjectField();
             });
+            if (subjectInput) {
+                subjectInput.addEventListener('input', function() {
+                    try {
+                        localStorage.setItem(EMAIL_ALLOC_GENERAL_SUBJECT_STORAGE, subjectInput.value);
+                    } catch (e) {}
+                });
+            }
         }
         if (document.readyState === 'loading') {
             document.addEventListener('DOMContentLoaded', initEmailAllocationChannelSelect);
@@ -8119,6 +8167,7 @@ HTML_TEMPLATE = """
 
         // Send email to individual agent
         function sendEmailToAgent(agentName, emailId, buttonElement) {
+            if (!requireGeneralAllocationSubject()) return;
             const statusDiv = document.getElementById('email-send-status');
             statusDiv.innerHTML = '<div style="color: #007bff; padding: 10px; background: #e7f3ff; border-radius: 5px;"><i class="fas fa-spinner fa-spin"></i> Sending email to ' + agentName + '... Please wait.</div>';
             
@@ -8137,7 +8186,8 @@ HTML_TEMPLATE = """
                 body: JSON.stringify({ 
                     agent_name: agentName,
                     email_id: emailId,
-                    allocation_channel: getEmailAllocationChannel()
+                    allocation_channel: getEmailAllocationChannel(),
+                    email_subject: getGeneralAllocationSubject()
                 })
             })
             .then(response => response.json())
@@ -8185,6 +8235,7 @@ HTML_TEMPLATE = """
         function sendEmailToAllAgents() {
             const sendAllBtn = document.getElementById('send-all-btn');
             const statusDiv = document.getElementById('email-send-status');
+            if (!requireGeneralAllocationSubject()) return;
             
             // Confirm before sending
             if (!confirm('Are you sure you want to send emails to ALL agents? This may take a few minutes.')) {
@@ -8205,7 +8256,8 @@ HTML_TEMPLATE = """
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({
-                    allocation_channel: getEmailAllocationChannel()
+                    allocation_channel: getEmailAllocationChannel(),
+                    email_subject: getGeneralAllocationSubject()
                 })
             })
             .then(response => response.json())
@@ -26456,6 +26508,36 @@ def get_ist_today_date_str():
     return datetime.now(ist_tz).strftime("%m/%d/%Y")
 
 
+def build_email_agent_allocation_message(
+    agent_name, row_count, channel, today_date=None, custom_subject=None
+):
+    """Subject, HTML body, and attachment name for Email Agents sends."""
+    today_date = today_date or get_ist_today_date_str()
+    safe_agent = html.escape(str(agent_name or ""))
+    if channel == "general":
+        subject = str(custom_subject or "").strip()
+        if not subject:
+            raise ValueError("Email subject is required for General Allocation.")
+    else:
+        subject = f"Your Work Allocation - {agent_name} - {today_date}"
+    html_content = f"""
+            <html>
+            <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+                <h2>Your Work Allocation - {safe_agent}</h2>
+                <p>Dear {safe_agent},</p>
+                <p>Your work allocation has been prepared and is attached to this email.</p>
+                <p><strong>Total Rows:</strong> {int(row_count)}</p>
+                <p>Please review the attached Excel file for detailed allocation information.</p>
+                <p>Best regards,<br>Allocation System</p>
+            </body>
+            </html>
+            """
+    attachment_filename = (
+        f'{agent_name}_allocation_{datetime.now().strftime("%Y%m%d")}.xlsx'
+    )
+    return subject, html_content, attachment_filename
+
+
 @app.route("/send_email_to_agent", methods=["POST"])
 @admin_required
 def send_email_to_agent():
@@ -26526,28 +26608,22 @@ def send_email_to_agent():
             with open(temp_path, "rb") as f:
                 excel_bytes = io.BytesIO(f.read())
 
-            # Prepare email content
-            html_content = f"""
-            <html>
-            <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-                <h2>Your Work Allocation - {agent_name}</h2>
-                <p>Dear {agent_name},</p>
-                <p>Your work allocation has been prepared and is attached to this email.</p>
-                <p><strong>Total Rows:</strong> {len(agent_rows)}</p>
-                <p>Please review the attached Excel file for detailed allocation information.</p>
-                <p>Best regards,<br>Allocation System</p>
-            </body>
-            </html>
-            """
-
-            # Send email
             today_date = get_ist_today_date_str()
-            attachment_filename = (
-                f'{agent_name}_allocation_{datetime.now().strftime("%Y%m%d")}.xlsx'
-            )
+            try:
+                subject, html_content, attachment_filename = (
+                    build_email_agent_allocation_message(
+                        agent_name,
+                        len(agent_rows),
+                        channel,
+                        today_date=today_date,
+                        custom_subject=data.get("email_subject"),
+                    )
+                )
+            except ValueError as e:
+                return jsonify({"success": False, "error": str(e)})
             success, message = send_email_with_resend(
                 to_email=email_id,
-                subject=f"Your Work Allocation - {agent_name} - {today_date}",
+                subject=subject,
                 html_content=html_content,
                 attachment_data=excel_bytes,
                 attachment_filename=attachment_filename,
@@ -26622,6 +26698,14 @@ def send_email_to_all_agents():
             )
 
         results = {"success": [], "failed": [], "skipped": []}
+        custom_subject = data.get("email_subject")
+        if channel == "general" and not str(custom_subject or "").strip():
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "Email subject is required for General Allocation.",
+                }
+            )
 
         today_date = get_ist_today_date_str()
 
@@ -26675,25 +26759,18 @@ def send_email_to_all_agents():
                     with open(temp_path, "rb") as f:
                         excel_bytes = io.BytesIO(f.read())
 
-                    # Prepare email content
-                    html_content = f"""
-                    <html>
-                    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-                        <h2>Your Work Allocation - {agent_name}</h2>
-                        <p>Dear {agent_name},</p>
-                        <p>Your work allocation has been prepared and is attached to this email.</p>
-                        <p><strong>Total Rows:</strong> {len(agent_rows)}</p>
-                        <p>Please review the attached Excel file for detailed allocation information.</p>
-                        <p>Best regards,<br>Allocation System</p>
-                    </body>
-                    </html>
-                    """
-
-                    # Send email
-                    attachment_filename = f'{agent_name}_allocation_{datetime.now().strftime("%Y%m%d")}.xlsx'
+                    subject, html_content, attachment_filename = (
+                        build_email_agent_allocation_message(
+                            agent_name,
+                            len(agent_rows),
+                            channel,
+                            today_date=today_date,
+                            custom_subject=custom_subject,
+                        )
+                    )
                     success, message = send_email_with_resend(
                         to_email=email_id,
-                        subject=f"Your Work Allocation - {agent_name} - {today_date}",
+                        subject=subject,
                         html_content=html_content,
                         attachment_data=excel_bytes,
                         attachment_filename=attachment_filename,

@@ -4287,6 +4287,20 @@ HTML_TEMPLATE = """
                     }
                 });
                 
+                // Email Allocations uses in-page tabs, not separate content divs
+                var emailTabBySubmenu = {
+                    'email-agents': 'agent',
+                    'email-auditors': 'auditor',
+                    'email-pending': 'pending',
+                    'email-mismatch': 'mismatch'
+                };
+                if (menuName === 'email-allocation' && emailTabBySubmenu[submenuName]) {
+                    var emailContent = document.getElementById('email-allocation-content');
+                    if (emailContent) emailContent.style.display = 'block';
+                    if (typeof switchEmailTab === 'function') {
+                        switchEmailTab(emailTabBySubmenu[submenuName]);
+                    }
+                } else {
                 // Show corresponding content
                 let contentId = submenuName + '-content';
                 const content = document.getElementById(contentId);
@@ -4301,6 +4315,7 @@ HTML_TEMPLATE = """
                     }
                 } else {
                     console.warn('Content not found for:', contentId);
+                }
                 }
             } else {
                 // Show main menu content
@@ -4463,7 +4478,11 @@ HTML_TEMPLATE = """
                 'imagen-tracker': 'Imagen Tracker',
                 'imagen-qc-tracker': 'Imagen QC Tracker',
                 'ar-ticker': 'AR Ticker',
-                'nh-bv-tracker': 'NH BV Tracker'
+                'nh-bv-tracker': 'NH BV Tracker',
+                'email-agents': 'Email Agents Allocations',
+                'email-auditors': 'Email Auditors Allocations',
+                'email-pending': 'Email Pending Verification',
+                'email-mismatch': 'Email Mismatch allocation data'
             };
             return names[submenuName] || submenuName;
         }
@@ -4537,9 +4556,32 @@ HTML_TEMPLATE = """
                 </ul>
             </li>
             <li>
-                <div class="menu-item {% if current_menu == 'email-allocation' %}active{% endif %}" onclick="switchAdminMenu('email-allocation', '')">
+                <div class="menu-item {% if current_menu == 'email-allocation' %}active expanded{% endif %}" data-menu="email-allocation" onclick="toggleAdminMenuAccordion('email-allocation', 'email-agents')">
                     <i class="fas fa-envelope"></i> Email Allocations
+                    <span class="accordion-chevron">▼</span>
                 </div>
+                <ul class="submenu" style="display: {% if current_menu == 'email-allocation' %}block{% else %}none{% endif %}; list-style: none; padding-left: 0;">
+                    <li>
+                        <div class="submenu-item {% if current_menu == 'email-allocation' and current_submenu in ['email-agents', ''] %}active{% endif %}" data-submenu="email-agents" onclick="switchAdminMenu('email-allocation', 'email-agents')">
+                            <i class="fas fa-users"></i> Email Agents Allocations
+                        </div>
+                    </li>
+                    <li>
+                        <div class="submenu-item {% if current_submenu == 'email-auditors' %}active{% endif %}" data-submenu="email-auditors" onclick="switchAdminMenu('email-allocation', 'email-auditors')">
+                            <i class="fas fa-user-check"></i> Email Auditors Allocations
+                        </div>
+                    </li>
+                    <li>
+                        <div class="submenu-item {% if current_submenu == 'email-pending' %}active{% endif %}" data-submenu="email-pending" onclick="switchAdminMenu('email-allocation', 'email-pending')">
+                            <i class="fas fa-file-pdf"></i> Email Pending Verification
+                        </div>
+                    </li>
+                    <li>
+                        <div class="submenu-item {% if current_submenu == 'email-mismatch' %}active{% endif %}" data-submenu="email-mismatch" onclick="switchAdminMenu('email-allocation', 'email-mismatch')">
+                            <i class="fas fa-not-equal"></i> Email Mismatch allocation data
+                        </div>
+                    </li>
+                </ul>
             </li>
             <li>
                 <div class="menu-item {% if current_menu == 'agent-consolidation' %}active expanded{% endif %}" data-menu="agent-consolidation" onclick="toggleAdminMenuAccordion('agent-consolidation', 'day-shift')">
@@ -5397,7 +5439,7 @@ HTML_TEMPLATE = """
                 <div id="email-allocation-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' %}block{% else %}none{% endif %};">
                     
                     <!-- Tab Buttons -->
-                    <div style="display: flex; gap: 0; margin-bottom: 25px; border-bottom: 2px solid #e0e0e0;">
+                    <div style="display: flex; flex-wrap: wrap; gap: 0; margin-bottom: 25px; border-bottom: 2px solid #e0e0e0; overflow-x: auto;">
                         <button type="button" id="email-tab-agent" onclick="switchEmailTab('agent')" style="padding: 12px 24px; font-size: 14px; font-weight: 600; border: none; border-bottom: 3px solid #667eea; background: transparent; color: #667eea; cursor: pointer; transition: all 0.2s;">
                             <i class="fas fa-users"></i> Email Agents Allocations
                         </button>

@@ -34,7 +34,7 @@ import time
 import threading
 from collections import Counter
 from functools import wraps
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from dotenv import load_dotenv
 import base64
 
@@ -1501,6 +1501,7 @@ def _build_and_save_imagen_xlsx(sheets, agent_allocs, dest_path):
                 df_copy = df_copy[cols]
             df_copy = drop_auditors_column_from_export_df(df_copy)
             df_copy = _ensure_allocation_date_first_column(df_copy)
+            df_copy = add_imagen_link_column(df_copy)
             df_copy.to_excel(writer, sheet_name=str(sheet_name)[:31], index=False)
 
     output_buffer.seek(0)
@@ -15165,6 +15166,116 @@ def _ensure_allocation_date_first_column(df, default_date=None):
     return out
 
 
+IMAGEN_LINK_QUERY_FIELDS = (
+    ("Patient Name", "patient_name"),
+    ("Patient DOB", "patient_dob"),
+    ("Subscriber Name", "subscriber_name"),
+    ("Subscriber DOB", "subscriber_dob"),
+    ("(PMS) Subscriber ID", "pms_subscriber_id"),
+    ("(PMS) Payer", "pms_payer"),
+)
+
+
+def imagen_link_base_url():
+    raw = str(os.environ.get("COMPARISON_TOOL_BASE_URL") or "").strip()
+    return raw or "http://localhost:5002/"
+
+
+def _detect_imagen_link_source_columns(df):
+    found = {}
+    if df is None or not hasattr(df, "columns"):
+        return found
+    normalized = {
+        _normalize_imagen_shift_header(col): col for col in df.columns
+    }
+    for header, param in IMAGEN_LINK_QUERY_FIELDS:
+        col = normalized.get(_normalize_imagen_shift_header(header))
+        if col is not None:
+            found[param] = col
+    return found
+
+
+def _imagen_link_cell_text(value):
+    if pd.isna(value):
+        return ""
+    if not isinstance(value, str) and hasattr(value, "strftime"):
+        try:
+            return value.strftime("%m/%d/%Y")
+        except Exception:
+            pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "nat"}:
+        return ""
+    return text
+
+
+def build_imagen_row_link(row, source_columns, base_url=None):
+    params = []
+    for _header, param in IMAGEN_LINK_QUERY_FIELDS:
+        col = source_columns.get(param)
+        if col is None:
+            continue
+        value = _imagen_link_cell_text(row[col] if col in getattr(row, "index", []) else "")
+        if not value:
+            continue
+        if param.endswith("_id"):
+            value = _normalize_patient_id_value(value) or value
+        params.append((param, value))
+    base = base_url or imagen_link_base_url()
+    parts = urlsplit(base)
+    path = parts.path if parts.path else "/"
+    extra = urlencode(params)
+    if extra and parts.query:
+        query = parts.query + "&" + extra
+    else:
+        query = extra or parts.query
+    return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
+def add_imagen_link_column(df):
+    """Append a Link column with comparison-tool URLs built from the row."""
+    if df is None or not hasattr(df, "columns"):
+        return df
+    source_columns = _detect_imagen_link_source_columns(df)
+    if not source_columns:
+        return df
+    out = df.copy()
+    drop_cols = [col for col in out.columns if str(col).strip().lower() == "link"]
+    if drop_cols:
+        out = out.drop(columns=drop_cols)
+    urls = []
+    for idx in out.index:
+        urls.append(build_imagen_row_link(out.loc[idx], source_columns))
+    out["Link"] = urls
+    return out
+
+
+def apply_imagen_link_hyperlinks_openpyxl(wb):
+    """Turn Link column values into clickable Excel hyperlinks."""
+    from openpyxl.styles import Font
+
+    link_font = Font(color="0563C1", underline="single")
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        if ws.max_row < 1 or ws.max_column < 1:
+            continue
+        link_col = None
+        for col_idx in range(1, ws.max_column + 1):
+            header = ws.cell(row=1, column=col_idx).value
+            if header is not None and str(header).strip().lower() == "link":
+                link_col = col_idx
+                break
+        if not link_col:
+            continue
+        for row_idx in range(2, ws.max_row + 1):
+            cell = ws.cell(row=row_idx, column=link_col)
+            url = str(cell.value or "").strip()
+            if not url:
+                continue
+            cell.hyperlink = url
+            cell.font = link_font
+
+
 def detect_and_assign_new_insurance_companies(
     data_df,
     agent_data,
@@ -26446,6 +26557,7 @@ def apply_comparison_tool_excel_output_styling(wb):
             headers.append("" if v is None else str(v))
         _apply_imagen_openpyxl_worksheet(ws, headers)
         apply_auto_column_widths_openpyxl(ws)
+    apply_imagen_link_hyperlinks_openpyxl(wb)
 
 
 def apply_last_uploaded_time_staleness_highlight_openpyxl(wb, stale_hours=2):
@@ -26686,6 +26798,7 @@ def send_email_to_agent():
         temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
         try:
             sheet_name = f"{agent_name}_Allocation"
+            agent_rows = add_imagen_link_column(agent_rows.copy())
             with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
                 agent_rows.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -26837,6 +26950,7 @@ def send_email_to_all_agents():
                 temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
                 try:
                     sheet_name = f"{agent_name}_Allocation"
+                    agent_rows = add_imagen_link_column(agent_rows.copy())
                     with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
                         agent_rows.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -28209,6 +28323,7 @@ def download_agent_allocation_excel():
             )
 
         # Create Excel file in memory
+        agent_rows = add_imagen_link_column(agent_rows)
         excel_buffer = io.BytesIO()
         with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
             agent_rows.to_excel(
@@ -29038,6 +29153,7 @@ def download_result():
 
                     df_copy = drop_auditors_column_from_export_df(df_copy)
                     df_copy = _ensure_allocation_date_first_column(df_copy)
+                    df_copy = add_imagen_link_column(df_copy)
 
                     df_copy.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -38994,6 +39110,7 @@ def download_agent_file():
 
                 agent_df_copy = drop_auditors_column_from_export_df(agent_df_copy)
                 agent_df_copy = _ensure_allocation_date_first_column(agent_df_copy)
+                agent_df_copy = add_imagen_link_column(agent_df_copy)
 
                 agent_df_copy.to_excel(
                     writer, sheet_name=f"{agent_name}_Allocation", index=False
@@ -40587,6 +40704,7 @@ def create_agent_excel_file(agent_name, agent_info):
 
         allocated_df = drop_auditors_column_from_export_df(allocated_df)
         allocated_df = _ensure_allocation_date_first_column(allocated_df)
+        allocated_df = add_imagen_link_column(allocated_df)
 
         # Create Excel buffer
         excel_buffer = io.BytesIO()

@@ -15232,6 +15232,31 @@ def build_imagen_row_link(row, source_columns, base_url=None):
     return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
 
 
+def imagen_link_enabled_for_channel(channel=None):
+    """Link column belongs on Imagen Allocation only, including Email Agents Imagen channels."""
+    if channel is None:
+        return True
+    text = str(channel).strip().lower().replace("-", "_")
+    if not text:
+        return True
+    return text.startswith("imagen_")
+
+
+def _drop_link_column(df):
+    if df is None or not hasattr(df, "columns"):
+        return df
+    drop_cols = [col for col in df.columns if str(col).strip().lower() == "link"]
+    if not drop_cols:
+        return df
+    return df.drop(columns=drop_cols)
+
+
+def maybe_add_imagen_link_column(df, channel=None):
+    if not imagen_link_enabled_for_channel(channel):
+        return _drop_link_column(df)
+    return add_imagen_link_column(df)
+
+
 def add_imagen_link_column(df):
     """Append a Link column with comparison-tool URLs built from the row."""
     if df is None or not hasattr(df, "columns"):
@@ -26798,7 +26823,7 @@ def send_email_to_agent():
         temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
         try:
             sheet_name = f"{agent_name}_Allocation"
-            agent_rows = add_imagen_link_column(agent_rows.copy())
+            agent_rows = maybe_add_imagen_link_column(agent_rows.copy(), channel)
             with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
                 agent_rows.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -26950,7 +26975,9 @@ def send_email_to_all_agents():
                 temp_fd, temp_path = tempfile.mkstemp(suffix=".xlsx")
                 try:
                     sheet_name = f"{agent_name}_Allocation"
-                    agent_rows = add_imagen_link_column(agent_rows.copy())
+                    agent_rows = maybe_add_imagen_link_column(
+                        agent_rows.copy(), channel
+                    )
                     with pd.ExcelWriter(temp_path, engine="openpyxl") as writer:
                         agent_rows.to_excel(writer, sheet_name=sheet_name, index=False)
 
@@ -28323,7 +28350,7 @@ def download_agent_allocation_excel():
             )
 
         # Create Excel file in memory
-        agent_rows = add_imagen_link_column(agent_rows)
+        agent_rows = maybe_add_imagen_link_column(agent_rows, allocation_channel)
         excel_buffer = io.BytesIO()
         with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
             agent_rows.to_excel(
@@ -39110,7 +39137,9 @@ def download_agent_file():
 
                 agent_df_copy = drop_auditors_column_from_export_df(agent_df_copy)
                 agent_df_copy = _ensure_allocation_date_first_column(agent_df_copy)
-                agent_df_copy = add_imagen_link_column(agent_df_copy)
+                agent_df_copy = maybe_add_imagen_link_column(
+                    agent_df_copy, agent_info.get("allocation_channel")
+                )
 
                 agent_df_copy.to_excel(
                     writer, sheet_name=f"{agent_name}_Allocation", index=False
@@ -40704,7 +40733,9 @@ def create_agent_excel_file(agent_name, agent_info):
 
         allocated_df = drop_auditors_column_from_export_df(allocated_df)
         allocated_df = _ensure_allocation_date_first_column(allocated_df)
-        allocated_df = add_imagen_link_column(allocated_df)
+        allocated_df = maybe_add_imagen_link_column(
+            allocated_df, agent_info.get("allocation_channel")
+        )
 
         # Create Excel buffer
         excel_buffer = io.BytesIO()

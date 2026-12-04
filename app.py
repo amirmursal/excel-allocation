@@ -15173,6 +15173,9 @@ IMAGEN_LINK_QUERY_FIELDS = (
     ("Subscriber DOB", "subscriber_dob"),
     ("(PMS) Subscriber ID", "pms_subscriber_id"),
     ("(PMS) Payer", "pms_payer"),
+    ("Appointment Date", "appointment_date"),
+    ("Provider Name", "provider_name"),
+    ("Location", "location"),
 )
 
 

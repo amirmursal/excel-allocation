@@ -15176,6 +15176,7 @@ IMAGEN_LINK_QUERY_FIELDS = (
     ("Appointment Date", "appointment_date"),
     ("Provider Name", "provider_name"),
     ("Location", "location"),
+    ("(PMS) Patient ID", "pms_patient_id"),
 )
 
 

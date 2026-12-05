@@ -60,6 +60,7 @@ from email_pending_verification import (
     names_match,
     process_pdf_file,
 )
+import dropbox_upload_status
 
 # Load environment variables
 load_dotenv()
@@ -1397,6 +1398,19 @@ class AllocationOutboundSend(db.Model):
     sent_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
 
     agent = db.relationship("User", backref="allocation_outbound_sends")
+
+
+class DayShiftUploadExpectation(db.Model):
+    """Patients emailed on a Day Shift send, keyed by IST send date and agent."""
+
+    __tablename__ = "day_shift_upload_expectations"
+
+    id = db.Column(db.Integer, primary_key=True)
+    report_date = db.Column(db.Date, nullable=False, index=True)
+    agent_name = db.Column(db.String(200), nullable=False)
+    patient_name = db.Column(db.String(255), nullable=False, default="")
+    patient_id = db.Column(db.String(64), nullable=False, default="")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
 _imagen_job_lock = threading.Lock()
@@ -4483,7 +4497,8 @@ HTML_TEMPLATE = """
                 'email-agents': 'Email Agents Allocations',
                 'email-auditors': 'Email Auditors Allocations',
                 'email-pending': 'Email Pending Verification',
-                'email-mismatch': 'Email Mismatch allocation data'
+                'email-mismatch': 'Email Mismatch allocation data',
+                'upload-status': 'Upload Status'
             };
             return names[submenuName] || submenuName;
         }
@@ -4565,6 +4580,11 @@ HTML_TEMPLATE = """
                     <li>
                         <div class="submenu-item {% if current_menu == 'email-allocation' and current_submenu in ['email-agents', ''] %}active{% endif %}" data-submenu="email-agents" onclick="switchAdminMenu('email-allocation', 'email-agents')">
                             <i class="fas fa-users"></i> Email Agents Allocations
+                        </div>
+                    </li>
+                    <li>
+                        <div class="submenu-item {% if current_submenu == 'upload-status' %}active{% endif %}" data-submenu="upload-status" onclick="switchAdminMenu('email-allocation', 'upload-status')">
+                            <i class="fas fa-cloud-upload-alt"></i> Upload Status
                         </div>
                     </li>
                     <li>
@@ -5437,7 +5457,7 @@ HTML_TEMPLATE = """
                 </div>
                 
                 <!-- Email Allocation Content -->
-                <div id="email-allocation-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' %}block{% else %}none{% endif %};">
+                <div id="email-allocation-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' and current_submenu != 'upload-status' %}block{% else %}none{% endif %};">
                     
                     <!-- Tab Buttons -->
                     <div style="display: flex; flex-wrap: wrap; gap: 0; margin-bottom: 25px; border-bottom: 2px solid #e0e0e0; overflow-x: auto;">
@@ -6150,6 +6170,33 @@ HTML_TEMPLATE = """
                     </div>
                     </div><!-- end email-mismatch-tab-content -->
 
+                </div>
+
+                <div id="upload-status-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' and current_submenu == 'upload-status' %}block{% else %}none{% endif %};">
+                    <div class="section">
+                        <h3>Upload Status</h3>
+                        <p style="color: #666; margin-bottom: 20px;">Download one sheet of Day Shift patients emailed on the selected India date, with YES/NO if that agent's Dropbox folder has a matching BV or EV PDF.</p>
+                        <form action="/download_upload_status" method="post" id="upload-status-download-form" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
+                            <div class="form-group" style="margin: 0;">
+                                <label for="upload-status-date" style="display: block; margin-bottom: 6px; font-weight: 600;">Date</label>
+                                <input type="date" id="upload-status-date" name="report_date" value="{{ upload_status_default_date }}" required style="padding: 10px 12px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px;">
+                            </div>
+                            <button type="submit" class="process-btn" id="upload-status-download-btn" style="background: linear-gradient(135deg, #27ae60, #2ecc71);">
+                                <i class="fas fa-download"></i> Download
+                            </button>
+                        </form>
+                        <div id="upload-status-message" style="display: none; margin-top: 16px;"></div>
+                    </div>
+                    <div class="processing-status" id="upload-status-processing-status" style="display: none;">
+                        <div class="processing-content">
+                            <div class="spinner"></div>
+                            <h3 id="upload-status-processing-title">Preparing download</h3>
+                            <div class="progress-container">
+                                <div class="progress-bar" style="width: 100%;">Please wait</div>
+                            </div>
+                            <div class="progress-text" id="upload-status-processing-text">Checking Dropbox folders and building the workbook…</div>
+                        </div>
+                    </div>
                 </div>
                 
                 <!-- Agent Consolidation Content -->
@@ -8260,7 +8307,8 @@ HTML_TEMPLATE = """
                         }
                     }
                     
-                    statusDiv.innerHTML = '<div style="color: #28a745; padding: 10px; background: #d4edda; border-radius: 5px;"><i class="fas fa-check-circle"></i> Successfully sent email to ' + agentName + ' (' + emailId + ').</div>';
+                    var dropboxNote = data.dropbox_error ? '<br><span style="color:#856404;">Dropbox: ' + data.dropbox_error + '</span>' : '';
+                    statusDiv.innerHTML = '<div style="color: #28a745; padding: 10px; background: #d4edda; border-radius: 5px;"><i class="fas fa-check-circle"></i> Successfully sent email to ' + agentName + ' (' + emailId + ').' + dropboxNote + '</div>';
                 } else {
                     // Re-enable button on error
                     if (buttonElement) {
@@ -8323,7 +8371,8 @@ HTML_TEMPLATE = """
                         if (data.results.success && data.results.success.length > 0) {
                             detailsHtml += '<div style="color: #28a745; margin-bottom: 5px;"><strong>✓ Successfully sent (' + data.results.success.length + '):</strong></div>';
                             data.results.success.forEach(function(item) {
-                                detailsHtml += '<div style="margin-left: 15px; margin-bottom: 2px;">• ' + item.agent_name + ' (' + item.email + ')</div>';
+                                var dropboxNote = item.dropbox_error ? ' — Dropbox: ' + item.dropbox_error : '';
+                                detailsHtml += '<div style="margin-left: 15px; margin-bottom: 2px;">• ' + item.agent_name + ' (' + item.email + ')' + dropboxNote + '</div>';
                             });
                         }
                         
@@ -9209,6 +9258,7 @@ HTML_TEMPLATE = """
             var titleEl = opts.titleId ? document.getElementById(opts.titleId) : null;
             var textEl = opts.textId ? document.getElementById(opts.textId) : null;
             var btn = opts.btnId ? document.getElementById(opts.btnId) : null;
+            var messageEl = opts.messageId ? document.getElementById(opts.messageId) : null;
             var defaultBtnHtml = opts.defaultBtnHtml || '<i class="fas fa-download"></i> Download';
 
             function parseFilenameFromCD(cd) {
@@ -9228,7 +9278,34 @@ HTML_TEMPLATE = """
                 return null;
             }
 
+            function setDownloadMessage(text, kind) {
+                if (!messageEl) return;
+                var msg = String(text || '').trim();
+                if (!msg) {
+                    messageEl.style.display = 'none';
+                    messageEl.textContent = '';
+                    messageEl.className = '';
+                    return;
+                }
+                var isInfo = kind === 'info';
+                messageEl.className = isInfo ? 'alert alert-info' : 'alert alert-error';
+                messageEl.style.display = 'block';
+                messageEl.style.padding = '12px 15px';
+                messageEl.style.borderRadius = '6px';
+                if (isInfo) {
+                    messageEl.style.background = '#d1ecf1';
+                    messageEl.style.color = '#0c5460';
+                    messageEl.style.border = '1px solid #bee5eb';
+                } else {
+                    messageEl.style.background = '#f8d7da';
+                    messageEl.style.color = '#721c24';
+                    messageEl.style.border = '1px solid #f5c6cb';
+                }
+                messageEl.textContent = msg;
+            }
+
             function showModal() {
+                setDownloadMessage('');
                 if (titleEl) titleEl.textContent = opts.titleMsg || 'Preparing download';
                 if (textEl) textEl.textContent = opts.bodyMsg || 'Please wait…';
                 if (modal) modal.style.display = 'flex';
@@ -9261,10 +9338,12 @@ HTML_TEMPLATE = """
                         if (!resp.ok) {
                             if (ct.indexOf('json') >= 0) {
                                 return resp.json().then(function(j) {
-                                    throw new Error(
+                                    var err = new Error(
                                         (j && (j.error || j.message)) ||
                                             'Download failed'
                                     );
+                                    err.empty = !!(j && j.empty);
+                                    throw err;
                                 });
                             }
                             return resp.text().then(function(t) {
@@ -9279,6 +9358,11 @@ HTML_TEMPLATE = """
                                     (j && j.error) || 'Unexpected response'
                                 );
                             });
+                        }
+                        if (ct.indexOf('text/html') >= 0) {
+                            throw new Error(
+                                'Download failed. Check the date and try again.'
+                            );
                         }
                         var cd = resp.headers.get('Content-Disposition');
                         return resp.blob().then(function(blob) {
@@ -9303,10 +9387,16 @@ HTML_TEMPLATE = """
                         }, 5000);
                     })
                     .catch(function(err) {
-                        alert(
-                            'Download failed: ' +
-                                (err && err.message ? err.message : String(err))
-                        );
+                        var msg =
+                            err && err.message ? err.message : String(err);
+                        if (messageEl) {
+                            setDownloadMessage(
+                                msg,
+                                err && err.empty ? 'info' : 'error'
+                            );
+                            return;
+                        }
+                        alert('Download failed: ' + msg);
                     })
                     .finally(function() {
                         hideModal();
@@ -9841,6 +9931,19 @@ HTML_TEMPLATE = """
                 bodyMsg: 'Building NH BV tracker workbook. Please wait…',
                 defaultBtnHtml:
                     '<i class="fas fa-download"></i> Download NH BV Tracker',
+            });
+            bindFileDownloadFormWithModal({
+                formId: 'upload-status-download-form',
+                btnId: 'upload-status-download-btn',
+                modalId: 'upload-status-processing-status',
+                titleId: 'upload-status-processing-title',
+                textId: 'upload-status-processing-text',
+                titleMsg: 'Preparing download',
+                bodyMsg: 'Checking Dropbox folders and building the workbook. Please wait…',
+                defaultBtnHtml:
+                    '<i class="fas fa-download"></i> Download',
+                fallbackFilename: 'Upload Status.xlsx',
+                messageId: 'upload-status-message',
             });
             
             // Check if Imagen Allocation content is visible and initialize it
@@ -25927,6 +26030,7 @@ def index():
         nh_processing_result=nh_processing_result,
         current_menu=current_menu,
         current_submenu=current_submenu,
+        upload_status_default_date=_ist_today_date().isoformat(),
     )
     return rendered
 
@@ -26737,6 +26841,21 @@ def get_ist_today_date_str():
     return datetime.now(ist_tz).strftime("%m/%d/%Y")
 
 
+def _record_day_shift_upload_after_send(channel, agent_name, agent_rows):
+    if not dropbox_upload_status.is_day_shift_channel(channel):
+        return None
+    try:
+        return dropbox_upload_status.after_successful_day_shift_send(
+            db.session,
+            DayShiftUploadExpectation,
+            agent_rows,
+            agent_name,
+            _ist_today_date(),
+        )
+    except Exception as exc:
+        return str(exc)
+
+
 def build_email_agent_allocation_message(
     agent_name, row_count, channel, today_date=None, custom_subject=None
 ):
@@ -26869,12 +26988,16 @@ def send_email_to_agent():
                     email_id,
                     agent_id_hint=None,
                 )
-                return jsonify(
-                    {
-                        "success": True,
-                        "message": f"Email sent successfully to {agent_name}",
-                    }
+                dropbox_error = _record_day_shift_upload_after_send(
+                    channel, agent_name, agent_rows
                 )
+                payload = {
+                    "success": True,
+                    "message": f"Email sent successfully to {agent_name}",
+                }
+                if dropbox_error:
+                    payload["dropbox_error"] = dropbox_error
+                return jsonify(payload)
             else:
                 return jsonify({"success": False, "error": message})
 
@@ -27019,9 +27142,13 @@ def send_email_to_all_agents():
                             email_id,
                             agent_id_hint=None,
                         )
-                        results["success"].append(
-                            {"agent_name": agent_name, "email": email_id}
+                        dropbox_error = _record_day_shift_upload_after_send(
+                            channel, agent_name, agent_rows
                         )
+                        item = {"agent_name": agent_name, "email": email_id}
+                        if dropbox_error:
+                            item["dropbox_error"] = dropbox_error
+                        results["success"].append(item)
                     else:
                         results["failed"].append(
                             {"agent_name": agent_name, "reason": message}
@@ -27051,6 +27178,47 @@ def send_email_to_all_agents():
 
     except Exception as e:
         return jsonify({"success": False, "error": f"Error sending emails: {str(e)}"})
+
+
+@app.route("/download_upload_status", methods=["POST"])
+@admin_required
+def download_upload_status():
+    report_date = dropbox_upload_status.parse_report_date(
+        request.form.get("report_date")
+    )
+    if not report_date:
+        return jsonify({"success": False, "error": "Choose a valid date."}), 400
+    saved = dropbox_upload_status.load_saved_rows(
+        db.session, DayShiftUploadExpectation, report_date
+    )
+    if not saved:
+        return jsonify(
+            {
+                "success": False,
+                "empty": True,
+                "error": "No data for that date.",
+            }
+        ), 400
+    try:
+        client = dropbox_upload_status.build_dropbox_client()
+        files_by_agent = dropbox_upload_status.list_agent_pdf_names(
+            client,
+            report_date,
+            {row["agent_name"] for row in saved},
+        )
+    except Exception as exc:
+        return jsonify(
+            {"success": False, "error": f"Could not read Dropbox folders: {exc}"}
+        ), 400
+    rows = dropbox_upload_status.build_report_rows(saved, files_by_agent)
+    payload = dropbox_upload_status.build_report_workbook_bytes(rows)
+    filename = dropbox_upload_status.report_download_name(report_date)
+    return send_file(
+        io.BytesIO(payload),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=filename,
+    )
 
 
 @app.route("/reset_agent_email", methods=["POST"])

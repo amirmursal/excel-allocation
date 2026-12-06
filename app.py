@@ -1401,7 +1401,7 @@ class AllocationOutboundSend(db.Model):
 
 
 class DayShiftUploadExpectation(db.Model):
-    """Patients emailed on a Day Shift send, keyed by IST send date and agent."""
+    """Patients emailed on a tracked Imagen send, keyed by IST date, agent, and channel."""
 
     __tablename__ = "day_shift_upload_expectations"
 
@@ -1410,6 +1410,12 @@ class DayShiftUploadExpectation(db.Model):
     agent_name = db.Column(db.String(200), nullable=False)
     patient_name = db.Column(db.String(255), nullable=False, default="")
     patient_id = db.Column(db.String(64), nullable=False, default="")
+    channel = db.Column(
+        db.String(64),
+        nullable=False,
+        default="imagen_day_shift",
+        server_default="imagen_day_shift",
+    )
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
@@ -1719,11 +1725,33 @@ ar_ticker_source_filenames = []
 ar_ticker_file_ready = False
 
 
+def _ensure_upload_expectation_channel_column():
+    """Add channel on existing sqlite tables that predate the migration."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(db.engine)
+    table = DayShiftUploadExpectation.__tablename__
+    if table not in inspector.get_table_names():
+        DayShiftUploadExpectation.__table__.create(db.engine, checkfirst=True)
+        return
+    columns = {col["name"] for col in inspector.get_columns(table)}
+    if "channel" in columns:
+        return
+    db.session.execute(
+        text(
+            "ALTER TABLE day_shift_upload_expectations "
+            "ADD COLUMN channel VARCHAR(64) NOT NULL DEFAULT 'imagen_day_shift'"
+        )
+    )
+    db.session.commit()
+
+
 # Database helper functions
 def init_database():
     """Initialize database and create default users"""
     with app.app_context():
         db.create_all()
+        _ensure_upload_expectation_channel_column()
 
         # Create default admin user if it doesn't exist, or reset password if it exists
         admin_user = User.query.filter_by(username="admin").first()
@@ -6175,7 +6203,7 @@ HTML_TEMPLATE = """
                 <div id="upload-status-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' and current_submenu == 'upload-status' %}block{% else %}none{% endif %};">
                     <div class="section">
                         <h3>Upload Status</h3>
-                        <p style="color: #666; margin-bottom: 20px;">Download one sheet of Day Shift patients emailed on the selected India date, with YES/NO if that agent's Dropbox folder has a matching BV or EV PDF.</p>
+                        <p style="color: #666; margin-bottom: 20px;">Download one sheet of Day Shift, Night Shift, NTBP, and Daily Consolidate patients emailed on the selected India date, with YES/NO if that agent's Dropbox folder has a matching BV or EV PDF.</p>
                         <form action="/download_upload_status" method="post" id="upload-status-download-form" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
                             <div class="form-group" style="margin: 0;">
                                 <label for="upload-status-date" style="display: block; margin-bottom: 6px; font-weight: 600;">Date</label>
@@ -26842,7 +26870,7 @@ def get_ist_today_date_str():
 
 
 def _record_day_shift_upload_after_send(channel, agent_name, agent_rows):
-    if not dropbox_upload_status.is_day_shift_channel(channel):
+    if not dropbox_upload_status.is_upload_status_channel(channel):
         return None
     try:
         return dropbox_upload_status.after_successful_day_shift_send(
@@ -26851,6 +26879,7 @@ def _record_day_shift_upload_after_send(channel, agent_name, agent_rows):
             agent_rows,
             agent_name,
             _ist_today_date(),
+            channel=channel,
         )
     except Exception as exc:
         return str(exc)

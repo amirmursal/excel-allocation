@@ -1,4 +1,4 @@
-"""Day Shift Dropbox folders and the Upload Status Excel report."""
+"""Imagen Dropbox folders and the Upload Status Excel report."""
 
 import io
 import os
@@ -9,6 +9,14 @@ import pandas as pd
 
 
 DAY_SHIFT_CHANNEL = "imagen_day_shift"
+UPLOAD_STATUS_CHANNELS = frozenset(
+    {
+        "imagen_day_shift",
+        "imagen_night_shift",
+        "imagen_ntbp",
+        "imagen_daily_consolidate",
+    }
+)
 REPORT_COLUMNS = ("Agent Name", "Patient Name", "Patient ID", "PDF Present")
 PDF_ID_RE = re.compile(r"-([^-]+)-(?:BV|EV)\.pdf$", re.IGNORECASE)
 _ENGLISH_MONTHS = (
@@ -29,6 +37,15 @@ _ENGLISH_MONTHS = (
 
 def is_day_shift_channel(channel):
     return str(channel or "") == DAY_SHIFT_CHANNEL
+
+
+def is_upload_status_channel(channel):
+    return str(channel or "") in UPLOAD_STATUS_CHANNELS
+
+
+def normalize_channel(channel):
+    text = str(channel or "").strip()
+    return text if text in UPLOAD_STATUS_CHANNELS else DAY_SHIFT_CHANNEL
 
 
 def dropbox_root_path():
@@ -120,9 +137,14 @@ def extract_expected_patient_rows(df, agent_name):
     return rows
 
 
-def replace_saved_expectation_rows(session, model, report_date, agent_name, rows):
+def replace_saved_expectation_rows(
+    session, model, report_date, agent_name, rows, channel=DAY_SHIFT_CHANNEL
+):
     agent = str(agent_name or "").strip()
-    session.query(model).filter_by(report_date=report_date, agent_name=agent).delete()
+    channel = normalize_channel(channel)
+    session.query(model).filter_by(
+        report_date=report_date, agent_name=agent, channel=channel
+    ).delete()
     now = datetime.utcnow()
     for item in rows:
         session.add(
@@ -131,6 +153,7 @@ def replace_saved_expectation_rows(session, model, report_date, agent_name, rows
                 agent_name=agent,
                 patient_name=item.get("patient_name") or "",
                 patient_id=item.get("patient_id") or "",
+                channel=channel,
                 created_at=now,
             )
         )
@@ -347,7 +370,13 @@ def build_dropbox_client():
 
 
 def after_successful_day_shift_send(
-    session, model, df, agent_name, report_date, client=None
+    session,
+    model,
+    df,
+    agent_name,
+    report_date,
+    client=None,
+    channel=DAY_SHIFT_CHANNEL,
 ):
     """Save expected patients, then create missing Dropbox folders.
 
@@ -355,7 +384,7 @@ def after_successful_day_shift_send(
     """
     rows = extract_expected_patient_rows(df, agent_name)
     replace_saved_expectation_rows(
-        session, model, report_date, agent_name, rows
+        session, model, report_date, agent_name, rows, channel=channel
     )
     try:
         dbx = client if client is not None else build_dropbox_client()

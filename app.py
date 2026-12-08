@@ -27233,7 +27233,7 @@ def download_upload_status():
         files_by_agent = dropbox_upload_status.list_agent_pdf_names(
             client,
             report_date,
-            {row["agent_name"] for row in saved},
+            saved,
         )
     except Exception as exc:
         return jsonify(

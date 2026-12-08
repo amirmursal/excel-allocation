@@ -17,6 +17,12 @@ UPLOAD_STATUS_CHANNELS = frozenset(
         "imagen_daily_consolidate",
     }
 )
+AGENT_SHIFT_SUFFIX = {
+    "imagen_day_shift": "D",
+    "imagen_night_shift": "N",
+    "imagen_ntbp": "NTBP",
+    "imagen_daily_consolidate": "DC",
+}
 REPORT_COLUMNS = ("Agent Name", "Patient Name", "Patient ID", "PDF Present")
 PDF_ID_RE = re.compile(r"-([^-]+)-(?:BV|EV)\.pdf$", re.IGNORECASE)
 _ENGLISH_MONTHS = (
@@ -57,18 +63,26 @@ def english_month_name(report_date):
     return _ENGLISH_MONTHS[report_date.month - 1]
 
 
-def agent_folder_path(report_date, agent_name):
+def agent_folder_name(agent_name, channel=None):
     agent = str(agent_name or "").strip()
+    if not agent:
+        return ""
+    suffix = AGENT_SHIFT_SUFFIX.get(normalize_channel(channel), "D")
+    return f"{agent}-{suffix}"
+
+
+def agent_folder_path(report_date, agent_name, channel=None):
+    folder = agent_folder_name(agent_name, channel)
     root = dropbox_root_path()
     year = f"{report_date.year:04d}"
     month = english_month_name(report_date)
     day = f"{report_date.day:02d}"
-    return f"{root}/{year}/{month}/{day}/{agent}"
+    return f"{root}/{year}/{month}/{day}/{folder}"
 
 
-def folder_paths_to_create(report_date, agent_name):
+def folder_paths_to_create(report_date, agent_name, channel=None):
     """Year, month, day, and agent folders. Does not include the root path."""
-    full = agent_folder_path(report_date, agent_name)
+    full = agent_folder_path(report_date, agent_name, channel)
     root = dropbox_root_path()
     relative = full[len(root) :].lstrip("/")
     parts = [part for part in relative.split("/") if part]
@@ -171,6 +185,7 @@ def load_saved_rows(session, model, report_date):
             "agent_name": str(record.agent_name or "").strip(),
             "patient_name": str(record.patient_name or ""),
             "patient_id": str(record.patient_id or ""),
+            "channel": normalize_channel(getattr(record, "channel", None)),
         }
         for record in records
     ]
@@ -212,7 +227,7 @@ def build_report_rows(saved_rows, files_by_agent):
     for item in saved_rows or []:
         agent = str(item.get("agent_name") or "").strip()
         patient_id = str(item.get("patient_id") or "")
-        filenames = (files_by_agent or {}).get(agent, [])
+        filenames = _filenames_for_row(files_by_agent, agent, item.get("channel"))
         rows.append(
             {
                 "agent_name": agent,
@@ -307,9 +322,9 @@ def ensure_folder(client, path):
         raise
 
 
-def ensure_agent_day_folders(client, report_date, agent_name):
+def ensure_agent_day_folders(client, report_date, agent_name, channel=None):
     created = []
-    for path in folder_paths_to_create(report_date, agent_name):
+    for path in folder_paths_to_create(report_date, agent_name, channel):
         if ensure_folder(client, path):
             created.append(path)
     return created
@@ -338,11 +353,30 @@ def list_folder_file_names(client, path):
     return names
 
 
-def list_agent_pdf_names(client, report_date, agent_names):
+def _filenames_for_row(files_by_agent, agent, channel=None):
+    files_by_agent = files_by_agent or {}
+    channel = normalize_channel(channel)
+    if (agent, channel) in files_by_agent:
+        return files_by_agent[(agent, channel)]
+    return files_by_agent.get(agent, [])
+
+
+def list_agent_pdf_names(client, report_date, saved_rows):
     files_by_agent = {}
-    for agent in agent_names:
-        path = agent_folder_path(report_date, agent)
-        files_by_agent[agent] = list_folder_file_names(client, path)
+    for item in saved_rows or []:
+        if isinstance(item, str):
+            agent = item.strip()
+            channel = DAY_SHIFT_CHANNEL
+        else:
+            agent = str(item.get("agent_name") or "").strip()
+            channel = normalize_channel(item.get("channel"))
+        if not agent:
+            continue
+        key = (agent, channel)
+        if key in files_by_agent:
+            continue
+        path = agent_folder_path(report_date, agent, channel)
+        files_by_agent[key] = list_folder_file_names(client, path)
     return files_by_agent
 
 
@@ -388,7 +422,7 @@ def after_successful_day_shift_send(
     )
     try:
         dbx = client if client is not None else build_dropbox_client()
-        ensure_agent_day_folders(dbx, report_date, agent_name)
+        ensure_agent_day_folders(dbx, report_date, agent_name, channel=channel)
     except Exception as exc:
         return str(exc)
     return None

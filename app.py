@@ -6203,11 +6203,15 @@ HTML_TEMPLATE = """
                 <div id="upload-status-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' and current_submenu == 'upload-status' %}block{% else %}none{% endif %};">
                     <div class="section">
                         <h3>Upload Status</h3>
-                        <p style="color: #666; margin-bottom: 20px;">Download one sheet of Day Shift, Night Shift, NTBP, and Daily Consolidate patients emailed on the selected India date, with YES/NO if that agent's Dropbox folder has a matching BV or EV PDF.</p>
-                        <form action="/download_upload_status" method="post" id="upload-status-download-form" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
+                        <p style="color: #666; margin-bottom: 20px;">Pick the India date of the Dropbox folders. Upload a consolidation Excel with Agent Name, Patient Name, and (PMS) Patient ID. The report marks YES or NO from PDFs in that date's Dropbox folders. You do not need a prior email send in this app.</p>
+                        <form action="/download_upload_status" method="post" id="upload-status-download-form" enctype="multipart/form-data" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
                             <div class="form-group" style="margin: 0;">
                                 <label for="upload-status-date" style="display: block; margin-bottom: 6px; font-weight: 600;">Date</label>
                                 <input type="date" id="upload-status-date" name="report_date" value="{{ upload_status_default_date }}" required style="padding: 10px 12px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px;">
+                            </div>
+                            <div class="form-group" style="margin: 0;">
+                                <label for="upload-status-consolidation" style="display: block; margin-bottom: 6px; font-weight: 600;">Consolidation file</label>
+                                <input type="file" id="upload-status-consolidation" name="consolidation_file" accept=".xlsx,.xls" style="padding: 8px; border: 2px solid #ddd; border-radius: 8px; font-size: 14px; background: #fff;">
                             </div>
                             <button type="submit" class="process-btn" id="upload-status-download-btn" style="background: linear-gradient(135deg, #27ae60, #2ecc71);">
                                 <i class="fas fa-download"></i> Download
@@ -27217,29 +27221,67 @@ def download_upload_status():
     )
     if not report_date:
         return jsonify({"success": False, "error": "Choose a valid date."}), 400
-    saved = dropbox_upload_status.load_saved_rows(
-        db.session, DayShiftUploadExpectation, report_date
-    )
-    if not saved:
-        return jsonify(
-            {
-                "success": False,
-                "empty": True,
-                "error": "No data for that date.",
-            }
-        ), 400
+    upload = request.files.get("consolidation_file")
+    from_consolidation = bool(upload and str(upload.filename or "").strip())
+    if from_consolidation:
+        try:
+            saved = dropbox_upload_status.extract_expected_rows_from_excel(upload)
+        except Exception as exc:
+            return jsonify(
+                {
+                    "success": False,
+                    "error": f"Could not read the consolidation file: {exc}",
+                }
+            ), 400
+        if not saved:
+            return jsonify(
+                {
+                    "success": False,
+                    "empty": True,
+                    "error": (
+                        "No Agent Name / Patient Name / (PMS) Patient ID rows "
+                        "in that consolidation file."
+                    ),
+                }
+            ), 400
+    else:
+        saved = dropbox_upload_status.load_saved_rows(
+            db.session, DayShiftUploadExpectation, report_date
+        )
     try:
-        client = dropbox_upload_status.build_dropbox_client()
+        clients = dropbox_upload_status.build_dropbox_list_clients()
         files_by_agent = dropbox_upload_status.list_agent_pdf_names(
-            client,
+            clients[0],
             report_date,
             saved,
+            extra_clients=clients[1:],
         )
     except Exception as exc:
         return jsonify(
             {"success": False, "error": f"Could not read Dropbox folders: {exc}"}
         ), 400
-    rows = dropbox_upload_status.build_report_rows(saved, files_by_agent)
+    rows = dropbox_upload_status.build_report_rows(
+        saved, files_by_agent, include_extra_dropbox=not from_consolidation
+    )
+    if not rows:
+        available = dropbox_upload_status.load_saved_report_dates(
+            db.session, DayShiftUploadExpectation
+        )
+        extra = ""
+        if available:
+            extra = " Dates with emailed patients: " + ", ".join(
+                item.strftime("%m-%d-%Y") for item in available[:10]
+            )
+        return jsonify(
+            {
+                "success": False,
+                "empty": True,
+                "error": (
+                    "No emailed patients and no PDFs in Dropbox for that date."
+                    + extra
+                ),
+            }
+        ), 400
     payload = dropbox_upload_status.build_report_workbook_bytes(rows)
     filename = dropbox_upload_status.report_download_name(report_date)
     return send_file(

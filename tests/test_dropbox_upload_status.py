@@ -27,6 +27,11 @@ class ListResult:
         self.cursor = cursor
 
 
+class FolderMetadata:
+    def __init__(self, name):
+        self.name = name
+
+
 class FakeDropbox:
     def __init__(self):
         self.folders = set()
@@ -41,11 +46,27 @@ class FakeDropbox:
         self.folders.add(path)
         self.files.setdefault(path, [])
 
-    def files_list_folder(self, path):
-        if path not in self.folders and path not in self.files:
+    def files_list_folder(self, path, recursive=False):
+        prefix = path.rstrip("/") + "/"
+        child_folders = []
+        seen = set()
+        for folder in sorted(self.folders):
+            if not folder.startswith(prefix):
+                continue
+            child = folder[len(prefix) :].split("/")[0]
+            if child and child not in seen:
+                seen.add(child)
+                child_folders.append(child)
+        file_names = list(self.files.get(path, []))
+        if (
+            path not in self.folders
+            and path not in self.files
+            and not child_folders
+        ):
             raise FakeNotFound()
-        names = self.files.get(path, [])
-        return ListResult([SimpleNamespace(name=name) for name in names])
+        entries = [FolderMetadata(name) for name in child_folders]
+        entries.extend(SimpleNamespace(name=name) for name in file_names)
+        return ListResult(entries)
 
     def files_list_folder_continue(self, cursor):
         return ListResult([])
@@ -146,6 +167,52 @@ class TestDayShiftFolders(unittest.TestCase):
         self.assertEqual(client.files[folder], ["already-there-67890-BV.pdf"])
         self.assertEqual(client.delete_calls, [])
 
+    def test_reuses_existing_unsuffixed_agent_folder(self):
+        client = FakeDropbox()
+        report_date = date(2026, 12, 5)
+        legacy = dus.unsuffixed_agent_folder_path(report_date, "Jane Agent")
+        client.folders.update(
+            {
+                "/Imagen Allocation",
+                "/Imagen Allocation/2026",
+                "/Imagen Allocation/2026/December",
+                "/Imagen Allocation/2026/December/05",
+                legacy,
+            }
+        )
+        client.files[legacy] = ["already-there-67890-BV.pdf"]
+        created = dus.ensure_agent_day_folders(
+            client, report_date, "Jane Agent", channel="imagen_day_shift"
+        )
+        self.assertEqual(created, [])
+        self.assertNotIn(
+            "/Imagen Allocation/2026/December/05/Jane Agent-D",
+            client.folders,
+        )
+        self.assertEqual(client.files[legacy], ["already-there-67890-BV.pdf"])
+        self.assertEqual(client.delete_calls, [])
+
+    def test_night_shift_still_creates_n_when_unsuffixed_day_folder_exists(self):
+        client = FakeDropbox()
+        report_date = date(2026, 12, 5)
+        legacy = dus.unsuffixed_agent_folder_path(report_date, "Jane Agent")
+        client.folders.update(
+            {
+                "/Imagen Allocation",
+                "/Imagen Allocation/2026",
+                "/Imagen Allocation/2026/December",
+                "/Imagen Allocation/2026/December/05",
+                legacy,
+            }
+        )
+        created = dus.ensure_agent_day_folders(
+            client, report_date, "Jane Agent", channel="imagen_night_shift"
+        )
+        self.assertIn(
+            "/Imagen Allocation/2026/December/05/Jane Agent-N",
+            created,
+        )
+
     def test_only_day_shift_channel_is_tracked(self):
         self.assertTrue(dus.is_day_shift_channel("imagen_day_shift"))
         self.assertFalse(dus.is_day_shift_channel("imagen_night_shift"))
@@ -187,6 +254,40 @@ class TestExpectedPatients(unittest.TestCase):
         )
         rows = dus.extract_expected_patient_rows(df, "Ada")
         self.assertEqual(rows[0]["patient_id"], "00123")
+
+    def test_extracts_all_agents_from_consolidation_frame(self):
+        rows = dus.extract_expected_rows_from_frame(_alloc_df())
+        self.assertEqual(
+            [(item["agent_name"], item["patient_id"]) for item in rows],
+            [
+                ("Jane Agent", "67890"),
+                ("Jane Agent", "00123"),
+                ("Other Agent", "999"),
+            ],
+        )
+
+    def test_reads_consolidation_workbook_bytes(self):
+        buffer = io.BytesIO()
+        pd.DataFrame(
+            [
+                {
+                    "Agent Name": "Jane Agent",
+                    "Patient Name": "Pat",
+                    "(PMS) Patient ID": "67890",
+                },
+                {
+                    "Agent Name": "Ada",
+                    "Patient Name": "Ann",
+                    "(PMS) Patient ID": "00123",
+                },
+            ]
+        ).to_excel(buffer, index=False)
+        buffer.seek(0)
+        rows = dus.extract_expected_rows_from_excel(buffer)
+        self.assertEqual(
+            [(item["agent_name"], item["patient_id"]) for item in rows],
+            [("Jane Agent", "67890"), ("Ada", "00123")],
+        )
 
     def test_replace_saved_rows_for_same_agent_and_date(self):
         session = MagicMock()
@@ -283,6 +384,58 @@ class TestPdfPresent(unittest.TestCase):
             "YES",
         )
 
+    def test_folder_name_matches_existing_and_suffixed_labels(self):
+        self.assertTrue(dus.folder_matches_agent("Jane Agent", "Jane Agent"))
+        self.assertTrue(dus.folder_matches_agent("Jane Agent-D", "Jane Agent"))
+        self.assertTrue(dus.folder_matches_agent("jane agent-n", "Jane Agent"))
+        self.assertTrue(dus.folder_matches_agent("Jane Agent (1)", "Jane Agent"))
+        self.assertFalse(dus.folder_matches_agent("Other Agent", "Jane Agent"))
+
+    def test_lists_files_from_second_dropbox_client(self):
+        team = FakeDropbox()
+        home = FakeDropbox()
+        report_date = date(2026, 12, 5)
+        legacy = dus.unsuffixed_agent_folder_path(report_date, "Jane Agent")
+        home.folders.add(legacy)
+        home.files[legacy] = ["Pat-Aetna-67890-BV.pdf"]
+        saved = [
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Pat",
+                "patient_id": "67890",
+                "channel": "imagen_day_shift",
+            }
+        ]
+        files = dus.list_agent_pdf_names(
+            team, report_date, saved, extra_clients=[home]
+        )
+        rows = dus.build_report_rows(saved, files)
+        self.assertEqual(rows[0]["pdf_present"], "YES")
+
+    def test_upload_status_also_reads_legacy_unsuffixed_folder(self):
+        client = FakeDropbox()
+        report_date = date(2026, 12, 5)
+        suffixed = dus.agent_folder_path(
+            report_date, "Jane Agent", "imagen_day_shift"
+        )
+        legacy = dus.unsuffixed_agent_folder_path(report_date, "Jane Agent")
+        client.folders.add(suffixed)
+        client.files[suffixed] = []
+        client.folders.add(legacy)
+        client.files[legacy] = ["Pat-Aetna-67890-BV.pdf"]
+        saved = [
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Pat",
+                "patient_id": "67890",
+                "channel": "imagen_day_shift",
+            }
+        ]
+        files = dus.list_agent_pdf_names(client, report_date, saved)
+        rows = dus.build_report_rows(saved, files)
+        self.assertEqual(rows[0]["pdf_present"], "YES")
+        self.assertEqual(rows[0]["agent_name"], "Jane Agent")
+
     def test_file_in_another_agent_folder_is_no(self):
         saved = [
             {
@@ -323,6 +476,89 @@ class TestPdfPresent(unittest.TestCase):
         files_by_agent = {"Ada": ["A-Payer-1001-EV.pdf"]}
         rows = dus.build_report_rows(saved, files_by_agent)
         self.assertEqual([row["pdf_present"] for row in rows], ["YES", "YES"])
+
+    def test_patient_name_from_filename(self):
+        self.assertEqual(
+            dus.patient_name_from_filename(
+                "Joslin, Cendy-Paramount DentalHRI-67890-BV.pdf"
+            ),
+            "Joslin, Cendy",
+        )
+        self.assertEqual(
+            dus.patient_name_from_filename("Jane Doe-Aetna-12345-EV.pdf"),
+            "Jane Doe",
+        )
+
+    def test_dropbox_pdfs_are_rows_without_emailed_list(self):
+        files_by_agent = {
+            ("Afrin Hasware", "imagen_day_shift"): [
+                "Joslin, Cendy-Paramount DentalHRI-67890-BV.pdf",
+                "skip-me.pdf",
+            ]
+        }
+        rows = dus.build_report_rows([], files_by_agent)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agent_name"], "Afrin Hasware")
+        self.assertEqual(rows[0]["patient_name"], "Joslin, Cendy")
+        self.assertEqual(rows[0]["patient_id"], "67890")
+        self.assertEqual(rows[0]["pdf_present"], "YES")
+
+    def test_lists_dropbox_folders_when_saved_rows_are_empty(self):
+        client = FakeDropbox()
+        report_date = date(2026, 12, 10)
+        folder = dus.unsuffixed_agent_folder_path(report_date, "Afrin Hasware")
+        client.folders.add(folder)
+        client.files[folder] = ["Jane Doe-Aetna-12345-EV.pdf"]
+        files = dus.list_agent_pdf_names(client, report_date, [])
+        rows = dus.build_report_rows([], files)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agent_name"], "Afrin Hasware")
+        self.assertEqual(rows[0]["patient_id"], "12345")
+        self.assertEqual(rows[0]["pdf_present"], "YES")
+
+    def test_dropbox_pdf_not_on_saved_list_is_still_included(self):
+        saved = [
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Pat",
+                "patient_id": "111",
+                "channel": "imagen_day_shift",
+            }
+        ]
+        files_by_agent = {
+            ("Jane Agent", "imagen_day_shift"): [
+                "Pat-Aetna-111-BV.pdf",
+                "Other-Aetna-999-EV.pdf",
+            ]
+        }
+        rows = dus.build_report_rows(saved, files_by_agent)
+        by_id = {row["patient_id"]: row["pdf_present"] for row in rows}
+        self.assertEqual(by_id, {"111": "YES", "999": "YES"})
+
+    def test_consolidation_file_scores_yes_no_without_extra_dropbox_rows(self):
+        saved = [
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Pat",
+                "patient_id": "111",
+            },
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Missing",
+                "patient_id": "222",
+            },
+        ]
+        files_by_agent = {
+            ("Jane Agent", "imagen_night_shift"): [
+                "Pat-Aetna-111-EV.pdf",
+                "Extra-Aetna-999-EV.pdf",
+            ]
+        }
+        rows = dus.build_report_rows(
+            saved, files_by_agent, include_extra_dropbox=False
+        )
+        by_id = {row["patient_id"]: row["pdf_present"] for row in rows}
+        self.assertEqual(by_id, {"111": "YES", "222": "NO"})
 
 
 class TestWorkbook(unittest.TestCase):

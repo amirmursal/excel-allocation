@@ -71,13 +71,22 @@ def agent_folder_name(agent_name, channel=None):
     return f"{agent}-{suffix}"
 
 
-def agent_folder_path(report_date, agent_name, channel=None):
-    folder = agent_folder_name(agent_name, channel)
+def _date_folder_path(report_date):
     root = dropbox_root_path()
     year = f"{report_date.year:04d}"
     month = english_month_name(report_date)
     day = f"{report_date.day:02d}"
-    return f"{root}/{year}/{month}/{day}/{folder}"
+    return f"{root}/{year}/{month}/{day}"
+
+
+def agent_folder_path(report_date, agent_name, channel=None):
+    folder = agent_folder_name(agent_name, channel)
+    return f"{_date_folder_path(report_date)}/{folder}"
+
+
+def unsuffixed_agent_folder_path(report_date, agent_name):
+    agent = str(agent_name or "").strip()
+    return f"{_date_folder_path(report_date)}/{agent}"
 
 
 def folder_paths_to_create(report_date, agent_name, channel=None):
@@ -151,6 +160,53 @@ def extract_expected_patient_rows(df, agent_name):
     return rows
 
 
+def extract_expected_rows_from_frame(df):
+    agent_col = _find_column(
+        df, lambda header: "agent" in header.lower() and "name" in header.lower()
+    )
+    name_col = _find_column(df, lambda header: header.lower() == "patient name")
+    id_col = _find_column(df, lambda header: header.lower() == "(pms) patient id")
+    rows = []
+    if df is None or not hasattr(df, "iterrows"):
+        return rows
+    if agent_col is None and name_col is None and id_col is None:
+        return rows
+    for _idx, row in df.iterrows():
+        agent = patient_name_text(row.get(agent_col, "") if agent_col else "")
+        name = patient_name_text(row.get(name_col, "") if name_col else "")
+        patient_id = patient_id_text(row.get(id_col, "") if id_col else "")
+        if not agent:
+            continue
+        if not name and not patient_id:
+            continue
+        rows.append(
+            {
+                "agent_name": agent,
+                "patient_name": name,
+                "patient_id": patient_id,
+            }
+        )
+    return rows
+
+
+def extract_expected_rows_from_excel(source):
+    data = source
+    if hasattr(source, "read"):
+        payload = source.read()
+        if hasattr(source, "seek"):
+            try:
+                source.seek(0)
+            except Exception:
+                pass
+        data = io.BytesIO(payload)
+    workbook = pd.ExcelFile(data)
+    rows = []
+    for sheet in workbook.sheet_names:
+        frame = pd.read_excel(workbook, sheet_name=sheet, dtype=object)
+        rows.extend(extract_expected_rows_from_frame(frame))
+    return rows
+
+
 def replace_saved_expectation_rows(
     session, model, report_date, agent_name, rows, channel=DAY_SHIFT_CHANNEL
 ):
@@ -172,6 +228,16 @@ def replace_saved_expectation_rows(
             )
         )
     session.commit()
+
+
+def load_saved_report_dates(session, model):
+    rows = (
+        session.query(model.report_date)
+        .distinct()
+        .order_by(model.report_date.desc())
+        .all()
+    )
+    return [row[0] for row in rows if row and row[0]]
 
 
 def load_saved_rows(session, model, report_date):
@@ -203,6 +269,17 @@ def patient_id_from_filename(filename):
     return match.group(1)
 
 
+def patient_name_from_filename(filename):
+    text = str(filename or "")
+    match = PDF_ID_RE.search(text)
+    if not match:
+        return ""
+    prefix = text[: match.start()].strip()
+    if "-" in prefix:
+        return prefix.rsplit("-", 1)[0].strip()
+    return prefix
+
+
 def pdf_ids_from_filenames(filenames):
     found = set()
     for name in filenames or []:
@@ -222,7 +299,48 @@ def pdf_present_label(patient_id, filenames):
     return "NO"
 
 
-def build_report_rows(saved_rows, files_by_agent):
+def _saved_row_keys(saved_rows):
+    keys = set()
+    for item in saved_rows or []:
+        agent = str(item.get("agent_name") or "").strip().casefold()
+        patient_id = normalize_id_for_compare(item.get("patient_id"))
+        if agent and patient_id:
+            keys.add((agent, patient_id))
+    return keys
+
+
+def extra_rows_from_files(files_by_agent, saved_rows=None):
+    """YES rows for Dropbox PDFs that are not already on the emailed list."""
+    seen = _saved_row_keys(saved_rows)
+    extras = []
+    extra_seen = set()
+    for key, filenames in (files_by_agent or {}).items():
+        if isinstance(key, tuple):
+            agent = str(key[0] or "").strip()
+        else:
+            agent = str(key or "").strip()
+        if not agent:
+            continue
+        for name in filenames or []:
+            patient_id = patient_id_from_filename(name)
+            if not patient_id:
+                continue
+            ident = (agent.casefold(), normalize_id_for_compare(patient_id))
+            if ident in seen or ident in extra_seen:
+                continue
+            extra_seen.add(ident)
+            extras.append(
+                {
+                    "agent_name": agent,
+                    "patient_name": patient_name_from_filename(name),
+                    "patient_id": patient_id,
+                    "pdf_present": "YES",
+                }
+            )
+    return extras
+
+
+def build_report_rows(saved_rows, files_by_agent, include_extra_dropbox=True):
     rows = []
     for item in saved_rows or []:
         agent = str(item.get("agent_name") or "").strip()
@@ -236,6 +354,8 @@ def build_report_rows(saved_rows, files_by_agent):
                 "pdf_present": pdf_present_label(patient_id, filenames),
             }
         )
+    if include_extra_dropbox:
+        rows.extend(extra_rows_from_files(files_by_agent, saved_rows))
     rows.sort(
         key=lambda row: (
             row["agent_name"].casefold(),
@@ -322,8 +442,29 @@ def ensure_folder(client, path):
         raise
 
 
+def folder_exists(client, path):
+    try:
+        client.files_list_folder(path)
+        return True
+    except Exception as exc:
+        if _is_not_found_error(exc):
+            return False
+        raise
+
+
 def ensure_agent_day_folders(client, report_date, agent_name, channel=None):
+    """Create year/month/day/agent folders. Reuse an existing unsuffixed agent folder."""
     created = []
+    suffixed = agent_folder_path(report_date, agent_name, channel)
+    legacy = unsuffixed_agent_folder_path(report_date, agent_name)
+    if folder_exists(client, suffixed):
+        return created
+    # Day Shift originally used {Agent Name} with no suffix. Keep using it.
+    if (
+        normalize_channel(channel) == DAY_SHIFT_CHANNEL
+        and folder_exists(client, legacy)
+    ):
+        return created
     for path in folder_paths_to_create(report_date, agent_name, channel):
         if ensure_folder(client, path):
             created.append(path)
@@ -333,7 +474,10 @@ def ensure_agent_day_folders(client, report_date, agent_name, channel=None):
 def list_folder_file_names(client, path):
     names = []
     try:
-        result = client.files_list_folder(path)
+        try:
+            result = client.files_list_folder(path, recursive=True)
+        except TypeError:
+            result = client.files_list_folder(path)
         while True:
             for entry in result.entries:
                 name = getattr(entry, "name", None)
@@ -355,32 +499,172 @@ def list_folder_file_names(client, path):
 
 def _filenames_for_row(files_by_agent, agent, channel=None):
     files_by_agent = files_by_agent or {}
-    channel = normalize_channel(channel)
-    if (agent, channel) in files_by_agent:
-        return files_by_agent[(agent, channel)]
-    return files_by_agent.get(agent, [])
-
-
-def list_agent_pdf_names(client, report_date, saved_rows):
-    files_by_agent = {}
-    for item in saved_rows or []:
-        if isinstance(item, str):
-            agent = item.strip()
-            channel = DAY_SHIFT_CHANNEL
+    agent = str(agent or "").strip()
+    names = []
+    wanted = agent.casefold()
+    for key, filenames in files_by_agent.items():
+        if isinstance(key, tuple):
+            key_agent = str(key[0] or "").strip()
         else:
-            agent = str(item.get("agent_name") or "").strip()
-            channel = normalize_channel(item.get("channel"))
+            key_agent = str(key or "").strip()
+        if key_agent.casefold() == wanted:
+            _merge_filenames(names, filenames)
+    if not names and channel:
+        names = list(files_by_agent.get((agent, normalize_channel(channel)), []) or [])
+    return names
+
+
+_CONFLICT_FOLDER_RE = re.compile(r" \(\d+\)$")
+
+
+def agent_display_name_from_folder(folder_name):
+    text = str(folder_name or "").strip()
+    text = _CONFLICT_FOLDER_RE.sub("", text)
+    suffixes = sorted(
+        (f"-{suffix}" for suffix in AGENT_SHIFT_SUFFIX.values()),
+        key=len,
+        reverse=True,
+    )
+    folded = text.casefold()
+    for suffix in suffixes:
+        if folded.endswith(suffix.casefold()):
+            return text[: -len(suffix)].rstrip()
+    return text
+
+
+def channel_from_folder_name(folder_name):
+    text = str(folder_name or "").strip()
+    text = _CONFLICT_FOLDER_RE.sub("", text)
+    folded = text.casefold()
+    for channel, suffix in sorted(
+        AGENT_SHIFT_SUFFIX.items(), key=lambda item: len(item[1]), reverse=True
+    ):
+        if folded.endswith(f"-{suffix.casefold()}"):
+            return channel
+    return DAY_SHIFT_CHANNEL
+
+
+def normalized_agent_folder_label(folder_name):
+    return agent_display_name_from_folder(folder_name).casefold()
+
+
+def folder_matches_agent(folder_name, agent_name):
+    wanted = str(agent_name or "").strip().casefold()
+    if not wanted:
+        return False
+    return normalized_agent_folder_label(folder_name) == wanted
+
+
+def list_folder_dir_names(client, path):
+    names = []
+    try:
+        result = client.files_list_folder(path)
+        while True:
+            for entry in result.entries:
+                name = getattr(entry, "name", None)
+                if not name:
+                    continue
+                if type(entry).__name__ == "FolderMetadata":
+                    names.append(name)
+            if not getattr(result, "has_more", False):
+                break
+            result = client.files_list_folder_continue(result.cursor)
+    except Exception as exc:
+        if _is_not_found_error(exc):
+            return []
+        raise
+    return names
+
+
+def _merge_filenames(target, names):
+    seen = set(target)
+    for name in names or []:
+        if name not in seen:
+            seen.add(name)
+            target.append(name)
+    return target
+
+
+def _agent_paths_to_list(client, report_date, agent_name, channel, date_dirs=None):
+    paths = [
+        agent_folder_path(report_date, agent_name, channel),
+        unsuffixed_agent_folder_path(report_date, agent_name),
+    ]
+    date_path = _date_folder_path(report_date)
+    if date_dirs is None:
+        date_dirs = list_folder_dir_names(client, date_path)
+    for name in date_dirs or []:
+        if folder_matches_agent(name, agent_name):
+            paths.append(f"{date_path}/{name}")
+    unique = []
+    seen = set()
+    for path in paths:
+        if path and path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
+
+
+def discover_agent_folders(client, report_date):
+    found = []
+    seen = set()
+    for folder_name in list_folder_dir_names(client, _date_folder_path(report_date)):
+        agent = agent_display_name_from_folder(folder_name)
         if not agent:
             continue
-        key = (agent, channel)
-        if key in files_by_agent:
+        channel = channel_from_folder_name(folder_name)
+        key = (agent.casefold(), channel)
+        if key in seen:
             continue
-        path = agent_folder_path(report_date, agent, channel)
-        files_by_agent[key] = list_folder_file_names(client, path)
+        seen.add(key)
+        found.append({"agent_name": agent, "channel": channel})
+    return found
+
+
+def list_agent_pdf_names(client, report_date, saved_rows, extra_clients=None):
+    clients = [item for item in [client, *(extra_clients or [])] if item is not None]
+    files_by_agent = {}
+
+    def _target_key(agent, channel):
+        agent = str(agent or "").strip()
+        channel = normalize_channel(channel)
+        if not agent:
+            return None
+        wanted = agent.casefold()
+        for key in files_by_agent:
+            if (
+                isinstance(key, tuple)
+                and str(key[0]).casefold() == wanted
+                and key[1] == channel
+            ):
+                return key
+        return (agent, channel)
+
+    def _add(agent, channel, names):
+        key = _target_key(agent, channel)
+        if key is None:
+            return
+        bucket = files_by_agent.setdefault(key, [])
+        _merge_filenames(bucket, names)
+
+    for item in saved_rows or []:
+        if isinstance(item, str):
+            _add(item.strip(), DAY_SHIFT_CHANNEL, [])
+        else:
+            _add(item.get("agent_name"), item.get("channel"), [])
+
+    date_path = _date_folder_path(report_date)
+    for dbx in clients:
+        for folder_name in list_folder_dir_names(dbx, date_path):
+            agent = agent_display_name_from_folder(folder_name)
+            if not agent:
+                continue
+            names = list_folder_file_names(dbx, f"{date_path}/{folder_name}")
+            _add(agent, channel_from_folder_name(folder_name), names)
     return files_by_agent
 
 
-def build_dropbox_client():
+def build_dropbox_client(use_namespace_root=None):
     import dropbox
     from dropbox.common import PathRoot
 
@@ -398,9 +682,20 @@ def build_dropbox_client():
         app_secret=app_secret,
     )
     namespace_id = str(os.environ.get("DROPBOX_PATH_ROOT_NAMESPACE_ID") or "").strip()
-    if namespace_id:
+    if use_namespace_root is None:
+        use_namespace_root = bool(namespace_id)
+    if use_namespace_root and namespace_id:
         client = client.with_path_root(PathRoot.namespace_id(namespace_id))
     return client
+
+
+def build_dropbox_list_clients():
+    primary = build_dropbox_client()
+    clients = [primary]
+    namespace_id = str(os.environ.get("DROPBOX_PATH_ROOT_NAMESPACE_ID") or "").strip()
+    if namespace_id:
+        clients.append(build_dropbox_client(use_namespace_root=False))
+    return clients
 
 
 def after_successful_day_shift_send(

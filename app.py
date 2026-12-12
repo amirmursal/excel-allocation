@@ -5594,10 +5594,19 @@ HTML_TEMPLATE = """
                                 <p style="color: #666; margin-top: 5px; margin-bottom: 0;">Staff Details File: {{ email_staff_filename }}</p>
                         {% endif %}
                             </div>
+                            <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                            <form action="/download_email_agents_allocation" method="post" id="download-email-agents-allocation-form" style="margin: 0;">
+                                <input type="hidden" name="allocation_channel" id="download-email-agents-channel" value="imagen_day_shift">
+                                <button type="submit" id="download-email-agents-allocation-btn" style="background: linear-gradient(135deg, #27ae60, #2ecc71); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600; transition: transform 0.2s; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
+                                    <i class="fas fa-download"></i> Download
+                                </button>
+                            </form>
                             <button type="button" id="send-all-btn" onclick="sendEmailToAllAgents()" style="background: linear-gradient(135deg, #e74c3c, #c0392b); color: white; border: none; padding: 12px 24px; border-radius: 5px; cursor: pointer; font-size: 14px; font-weight: 600; transition: transform 0.2s; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
                                 <i class="fas fa-paper-plane"></i> Send All
                             </button>
+                            </div>
                         </div>
+                        <div id="download-email-agents-allocation-message" style="display: none; margin-bottom: 12px;"></div>
                         <div style="overflow-x: auto;">
                             <table style="width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
                                 <thead>
@@ -5643,6 +5652,16 @@ HTML_TEMPLATE = """
                             </table>
                         </div>
                         <div id="email-send-status" style="margin-top: 15px;"></div>
+                    </div>
+                    <div class="processing-status" id="download-email-agents-allocation-processing-status" style="display: none;">
+                        <div class="processing-content">
+                            <div class="spinner"></div>
+                            <h3 id="download-email-agents-allocation-processing-title">Preparing download</h3>
+                            <div class="progress-container">
+                                <div class="progress-bar" style="width: 100%;">Please wait</div>
+                            </div>
+                            <div class="progress-text" id="download-email-agents-allocation-processing-text">Building the allocation workbook…</div>
+                        </div>
                     </div>
                     {% endif %}
                     
@@ -6203,7 +6222,7 @@ HTML_TEMPLATE = """
                 <div id="upload-status-content" class="admin-menu-content" style="display: {% if current_menu == 'email-allocation' and current_submenu == 'upload-status' %}block{% else %}none{% endif %};">
                     <div class="section">
                         <h3>Upload Status</h3>
-                        <p style="color: #666; margin-bottom: 20px;">Pick the India date of the Dropbox folders. Upload a consolidation Excel with Agent Name, Patient Name, and (PMS) Patient ID. The report marks YES or NO from PDFs in that date's Dropbox folders. You do not need a prior email send in this app.</p>
+                        <p style="color: #666; margin-bottom: 20px;">Pick the India date of the Dropbox folders, then upload a consolidation Excel. The report uses Agent Name, Patient Name, (PMS) Patient ID, and Remark from that file, and marks YES or NO from PDFs in that date's Dropbox folders.</p>
                         <form action="/download_upload_status" method="post" id="upload-status-download-form" enctype="multipart/form-data" style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
                             <div class="form-group" style="margin: 0;">
                                 <label for="upload-status-date" style="display: block; margin-bottom: 6px; font-weight: 600;">Date</label>
@@ -6211,9 +6230,9 @@ HTML_TEMPLATE = """
                             </div>
                             <div class="form-group" style="margin: 0;">
                                 <label for="upload-status-consolidation" style="display: block; margin-bottom: 6px; font-weight: 600;">Consolidation file</label>
-                                <input type="file" id="upload-status-consolidation" name="consolidation_file" accept=".xlsx,.xls" style="padding: 8px; border: 2px solid #ddd; border-radius: 8px; font-size: 14px; background: #fff;">
+                                <input type="file" id="upload-status-consolidation" name="consolidation_file" accept=".xlsx,.xls" required style="padding: 8px; border: 2px solid #ddd; border-radius: 8px; font-size: 14px; background: #fff;">
                             </div>
-                            <button type="submit" class="process-btn" id="upload-status-download-btn" style="background: linear-gradient(135deg, #27ae60, #2ecc71);">
+                            <button type="submit" class="process-btn" id="upload-status-download-btn" disabled>
                                 <i class="fas fa-download"></i> Download
                             </button>
                         </form>
@@ -8274,11 +8293,17 @@ HTML_TEMPLATE = """
                 }
             } catch (e) {}
             syncGeneralAllocationSubjectField();
+            function syncDownloadEmailAgentsChannel() {
+                var channelInput = document.getElementById('download-email-agents-channel');
+                if (channelInput) channelInput.value = getEmailAllocationChannel();
+            }
+            syncDownloadEmailAgentsChannel();
             sel.addEventListener('change', function() {
                 try {
                     localStorage.setItem(EMAIL_ALLOC_CHANNEL_STORAGE, sel.value);
                 } catch (e) {}
                 syncGeneralAllocationSubjectField();
+                syncDownloadEmailAgentsChannel();
             });
             if (subjectInput) {
                 subjectInput.addEventListener('input', function() {
@@ -9348,16 +9373,36 @@ HTML_TEMPLATE = """
                 }
             }
 
+            function fileReady() {
+                if (!opts.requireFileInputId) return true;
+                var input = document.getElementById(opts.requireFileInputId);
+                return !!(input && input.files && input.files.length);
+            }
+
             function hideModal() {
                 if (modal) modal.style.display = 'none';
                 if (btn) {
-                    btn.disabled = false;
+                    btn.disabled = !fileReady();
                     btn.innerHTML = defaultBtnHtml;
+                }
+            }
+
+            if (opts.requireFileInputId) {
+                var requiredInput = document.getElementById(opts.requireFileInputId);
+                if (btn) btn.disabled = !fileReady();
+                if (requiredInput) {
+                    requiredInput.addEventListener('change', function() {
+                        if (btn) btn.disabled = !fileReady();
+                    });
                 }
             }
 
             form.addEventListener('submit', function(e) {
                 e.preventDefault();
+                if (!fileReady()) {
+                    setDownloadMessage('Upload a consolidation file first.', 'info');
+                    return;
+                }
                 showModal();
                 var fd = new FormData(form);
                 fetch(form.action, {
@@ -9976,7 +10021,25 @@ HTML_TEMPLATE = """
                     '<i class="fas fa-download"></i> Download',
                 fallbackFilename: 'Upload Status.xlsx',
                 messageId: 'upload-status-message',
+                requireFileInputId: 'upload-status-consolidation',
             });
+            bindFileDownloadFormWithModal({
+                formId: 'download-email-agents-allocation-form',
+                btnId: 'download-email-agents-allocation-btn',
+                modalId: 'download-email-agents-allocation-processing-status',
+                titleId: 'download-email-agents-allocation-processing-title',
+                textId: 'download-email-agents-allocation-processing-text',
+                titleMsg: 'Preparing download',
+                bodyMsg: 'Building the allocation workbook with the same rows sent to agents. Please wait…',
+                defaultBtnHtml:
+                    '<i class="fas fa-download"></i> Download',
+                fallbackFilename: 'Agents_Allocation.xlsx',
+                messageId: 'download-email-agents-allocation-message',
+            });
+            var downloadAgentsChannel = document.getElementById('download-email-agents-channel');
+            if (downloadAgentsChannel && typeof getEmailAllocationChannel === 'function') {
+                downloadAgentsChannel.value = getEmailAllocationChannel();
+            }
             
             // Check if Imagen Allocation content is visible and initialize it
             const imageAllocationContent = document.getElementById('image-allocation-content');
@@ -27222,32 +27285,34 @@ def download_upload_status():
     if not report_date:
         return jsonify({"success": False, "error": "Choose a valid date."}), 400
     upload = request.files.get("consolidation_file")
-    from_consolidation = bool(upload and str(upload.filename or "").strip())
-    if from_consolidation:
-        try:
-            saved = dropbox_upload_status.extract_expected_rows_from_excel(upload)
-        except Exception as exc:
-            return jsonify(
-                {
-                    "success": False,
-                    "error": f"Could not read the consolidation file: {exc}",
-                }
-            ), 400
-        if not saved:
-            return jsonify(
-                {
-                    "success": False,
-                    "empty": True,
-                    "error": (
-                        "No Agent Name / Patient Name / (PMS) Patient ID rows "
-                        "in that consolidation file."
-                    ),
-                }
-            ), 400
-    else:
-        saved = dropbox_upload_status.load_saved_rows(
-            db.session, DayShiftUploadExpectation, report_date
-        )
+    if not upload or not str(upload.filename or "").strip():
+        return jsonify(
+            {
+                "success": False,
+                "empty": True,
+                "error": "Upload a consolidation file first.",
+            }
+        ), 400
+    try:
+        saved = dropbox_upload_status.extract_expected_rows_from_excel(upload)
+    except Exception as exc:
+        return jsonify(
+            {
+                "success": False,
+                "error": f"Could not read the consolidation file: {exc}",
+            }
+        ), 400
+    if not saved:
+        return jsonify(
+            {
+                "success": False,
+                "empty": True,
+                "error": (
+                    "No Agent Name / Patient Name / (PMS) Patient ID rows "
+                    "in that consolidation file."
+                ),
+            }
+        ), 400
     try:
         clients = dropbox_upload_status.build_dropbox_list_clients()
         files_by_agent = dropbox_upload_status.list_agent_pdf_names(
@@ -27261,25 +27326,14 @@ def download_upload_status():
             {"success": False, "error": f"Could not read Dropbox folders: {exc}"}
         ), 400
     rows = dropbox_upload_status.build_report_rows(
-        saved, files_by_agent, include_extra_dropbox=not from_consolidation
+        saved, files_by_agent, include_extra_dropbox=False
     )
     if not rows:
-        available = dropbox_upload_status.load_saved_report_dates(
-            db.session, DayShiftUploadExpectation
-        )
-        extra = ""
-        if available:
-            extra = " Dates with emailed patients: " + ", ".join(
-                item.strftime("%m-%d-%Y") for item in available[:10]
-            )
         return jsonify(
             {
                 "success": False,
                 "empty": True,
-                "error": (
-                    "No emailed patients and no PDFs in Dropbox for that date."
-                    + extra
-                ),
+                "error": "No matching rows to report for that date.",
             }
         ), 400
     payload = dropbox_upload_status.build_report_workbook_bytes(rows)
@@ -28633,6 +28687,66 @@ def download_agent_allocation_excel():
             ),
             500,
         )
+
+
+def _email_agents_allocation_workbook_bytes(df, channel):
+    rows = maybe_add_imagen_link_column(df.copy(), channel)
+    excel_buffer = io.BytesIO()
+    sheet_name = "Allocation"
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        rows.to_excel(writer, sheet_name=sheet_name, index=False)
+    excel_buffer.seek(0)
+    from openpyxl import load_workbook
+
+    wb = load_workbook(excel_buffer)
+    if channel == "nh":
+        apply_nh_style_priority_row_red_highlights_openpyxl(wb, sheet_name)
+    else:
+        apply_first_priority_full_row_red_openpyxl(wb, sheet_name)
+    apply_comparison_tool_excel_output_styling(wb)
+    out_buffer = io.BytesIO()
+    wb.save(out_buffer)
+    wb.close()
+    out_buffer.seek(0)
+    return out_buffer
+
+
+@app.route("/download_email_agents_allocation", methods=["POST"])
+@admin_required
+def download_email_agents_allocation():
+    """Download every row that Email Agents Allocations sends to agents."""
+    global email_allocation_data
+
+    if email_allocation_data is None:
+        return jsonify(
+            {"success": False, "error": "Upload an allocation file first."}
+        ), 400
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel = normalize_email_agent_allocation_channel(
+            request.form.get("allocation_channel") or payload.get("allocation_channel")
+        )
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+
+    try:
+        out_buffer = _email_agents_allocation_workbook_bytes(
+            email_allocation_data, channel
+        )
+        filename = (
+            f"Agents_Allocation_{_ist_today_date().strftime('%Y%m%d')}.xlsx"
+        )
+        return send_file(
+            out_buffer,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name=filename,
+        )
+    except Exception as e:
+        return jsonify(
+            {"success": False, "error": f"Error creating Excel file: {str(e)}"}
+        ), 500
 
 
 @app.route("/upload_allocation", methods=["POST"])

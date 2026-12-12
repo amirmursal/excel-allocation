@@ -23,7 +23,13 @@ AGENT_SHIFT_SUFFIX = {
     "imagen_ntbp": "NTBP",
     "imagen_daily_consolidate": "DC",
 }
-REPORT_COLUMNS = ("Agent Name", "Patient Name", "Patient ID", "PDF Present")
+REPORT_COLUMNS = (
+    "Agent Name",
+    "Patient Name",
+    "Patient ID",
+    "PDF Present",
+    "Remark",
+)
 PDF_ID_RE = re.compile(r"-([^-]+)-(?:BV|EV)\.pdf$", re.IGNORECASE)
 _ENGLISH_MONTHS = (
     "January",
@@ -160,12 +166,23 @@ def extract_expected_patient_rows(df, agent_name):
     return rows
 
 
+def _find_remark_column(df):
+    exact = _find_column(df, lambda header: header.lower() == "remark")
+    if exact:
+        return exact
+    remark_one = _find_column(df, lambda header: header.lower() == "remark 1")
+    if remark_one:
+        return remark_one
+    return _find_column(df, lambda header: "remark" in header.lower())
+
+
 def extract_expected_rows_from_frame(df):
     agent_col = _find_column(
         df, lambda header: "agent" in header.lower() and "name" in header.lower()
     )
     name_col = _find_column(df, lambda header: header.lower() == "patient name")
     id_col = _find_column(df, lambda header: header.lower() == "(pms) patient id")
+    remark_col = _find_remark_column(df)
     rows = []
     if df is None or not hasattr(df, "iterrows"):
         return rows
@@ -184,6 +201,9 @@ def extract_expected_rows_from_frame(df):
                 "agent_name": agent,
                 "patient_name": name,
                 "patient_id": patient_id,
+                "remark": patient_name_text(
+                    row.get(remark_col, "") if remark_col else ""
+                ),
             }
         )
     return rows
@@ -335,6 +355,7 @@ def extra_rows_from_files(files_by_agent, saved_rows=None):
                     "patient_name": patient_name_from_filename(name),
                     "patient_id": patient_id,
                     "pdf_present": "YES",
+                    "remark": "",
                 }
             )
     return extras
@@ -352,6 +373,7 @@ def build_report_rows(saved_rows, files_by_agent, include_extra_dropbox=True):
                 "patient_name": str(item.get("patient_name") or ""),
                 "patient_id": patient_id,
                 "pdf_present": pdf_present_label(patient_id, filenames),
+                "remark": str(item.get("remark") or ""),
             }
         )
     if include_extra_dropbox:
@@ -390,6 +412,7 @@ def build_report_workbook_bytes(rows):
         id_cell = sheet.cell(row=row_idx, column=3, value=str(item.get("patient_id") or ""))
         id_cell.number_format = "@"
         sheet.cell(row=row_idx, column=4, value=item.get("pdf_present") or "NO")
+        sheet.cell(row=row_idx, column=5, value=item.get("remark") or "")
     buffer = io.BytesIO()
     workbook.save(buffer)
     buffer.seek(0)

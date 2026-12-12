@@ -274,20 +274,42 @@ class TestExpectedPatients(unittest.TestCase):
                     "Agent Name": "Jane Agent",
                     "Patient Name": "Pat",
                     "(PMS) Patient ID": "67890",
+                    "Remark": "Workable",
                 },
                 {
                     "Agent Name": "Ada",
                     "Patient Name": "Ann",
                     "(PMS) Patient ID": "00123",
+                    "Remark": "NTC",
                 },
             ]
         ).to_excel(buffer, index=False)
         buffer.seek(0)
         rows = dus.extract_expected_rows_from_excel(buffer)
         self.assertEqual(
-            [(item["agent_name"], item["patient_id"]) for item in rows],
-            [("Jane Agent", "67890"), ("Ada", "00123")],
+            [
+                (item["agent_name"], item["patient_id"], item["remark"])
+                for item in rows
+            ],
+            [
+                ("Jane Agent", "67890", "Workable"),
+                ("Ada", "00123", "NTC"),
+            ],
         )
+
+    def test_picks_remark_1_when_remark_header_is_missing(self):
+        df = pd.DataFrame(
+            [
+                {
+                    "Agent Name": "Jane Agent",
+                    "Patient Name": "Pat",
+                    "(PMS) Patient ID": "67890",
+                    "Remark 1": "Verify",
+                }
+            ]
+        )
+        rows = dus.extract_expected_rows_from_frame(df)
+        self.assertEqual(rows[0]["remark"], "Verify")
 
     def test_replace_saved_rows_for_same_agent_and_date(self):
         session = MagicMock()
@@ -560,6 +582,27 @@ class TestPdfPresent(unittest.TestCase):
         by_id = {row["patient_id"]: row["pdf_present"] for row in rows}
         self.assertEqual(by_id, {"111": "YES", "222": "NO"})
 
+    def test_report_keeps_consolidation_remark(self):
+        saved = [
+            {
+                "agent_name": "Jane Agent",
+                "patient_name": "Pat",
+                "patient_id": "111",
+                "remark": "Workable",
+            }
+        ]
+        files_by_agent = {
+            ("Jane Agent", "imagen_day_shift"): ["Pat-Aetna-111-BV.pdf"]
+        }
+        rows = dus.build_report_rows(
+            saved, files_by_agent, include_extra_dropbox=False
+        )
+        self.assertEqual(rows[0]["remark"], "Workable")
+        self.assertEqual(rows[0]["pdf_present"], "YES")
+        payload = dus.build_report_workbook_bytes(rows)
+        sheet = load_workbook(io.BytesIO(payload))["Upload Status"]
+        self.assertEqual(sheet.cell(2, 5).value, "Workable")
+
 
 class TestWorkbook(unittest.TestCase):
     def test_one_sheet_four_columns_patient_id_text(self):
@@ -587,14 +630,17 @@ class TestWorkbook(unittest.TestCase):
         sheet = workbook["Upload Status"]
         headers = [cell.value for cell in sheet[1]]
         self.assertEqual(
-            headers, ["Agent Name", "Patient Name", "Patient ID", "PDF Present"]
+            headers,
+            ["Agent Name", "Patient Name", "Patient ID", "PDF Present", "Remark"],
         )
         self.assertEqual(sheet.cell(2, 1).value, "Ada")
         self.assertEqual(sheet.cell(2, 4).value, "YES")
+        self.assertFalse(sheet.cell(2, 5).value)
         self.assertEqual(sheet.cell(3, 1).value, "Bea")
         self.assertEqual(sheet.cell(3, 3).value, "00123")
         self.assertEqual(sheet.cell(3, 3).number_format, "@")
         self.assertEqual(sheet.cell(3, 4).value, "NO")
+        self.assertFalse(sheet.cell(3, 5).value)
         self.assertEqual(
             dus.report_download_name(date(2026, 12, 5)),
             "Upload Status 12-05-2026.xlsx",
